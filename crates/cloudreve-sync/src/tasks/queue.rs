@@ -17,6 +17,30 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+/// Raised when a task for the same drive, kind and path is already pending or
+/// running. Callers can treat this as "work is already scheduled" instead of a
+/// failure, which matters when the same path is discovered through several
+/// event paths (for example a directory create event that is later expanded
+/// into its descendants).
+#[derive(Debug, Clone)]
+pub struct TaskAlreadyQueued {
+    pub local_path: String,
+    pub kind: TaskKind,
+}
+
+impl std::fmt::Display for TaskAlreadyQueued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Task already exists for {} with type {}",
+            self.local_path,
+            self.kind.as_str()
+        )
+    }
+}
+
+impl std::error::Error for TaskAlreadyQueued {}
+
 #[derive(Debug, Clone)]
 pub struct TaskQueueConfig {
     pub max_concurrent: usize,
@@ -142,11 +166,10 @@ impl TaskQueue {
             .with_context(|| format!("Failed to persist task {}", task_id))?;
 
         if !inserted {
-            return Err(anyhow!(
-                "Task already exists for {} with type {}",
-                payload.local_path_display(),
-                payload.kind.as_str()
-            ));
+            return Err(anyhow::Error::new(TaskAlreadyQueued {
+                local_path: payload.local_path_display(),
+                kind: payload.kind,
+            }));
         }
 
         let payload = payload.with_task_id(task_id.clone());

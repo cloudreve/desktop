@@ -18,6 +18,8 @@ pub mod placeholder;
 #[cfg(windows)]
 pub mod remote_events;
 #[cfg(windows)]
+pub mod subtree;
+#[cfg(windows)]
 pub mod sync;
 #[cfg(windows)]
 pub mod utils;

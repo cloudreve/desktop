@@ -7,11 +7,12 @@ use crate::{
     drive::{
         mounts::Mount,
         placeholder::CrPlaceholder,
+        subtree::collect_subtree,
         sync::{GroupedFsEvents, SyncMode},
         utils::{local_path_to_cr_uri, notify_shell_change},
     },
     inventory::ConflictState,
-    tasks::TaskPayload,
+    tasks::{TaskAlreadyQueued, TaskPayload},
     utils::toast,
 };
 use anyhow::{Context, Result};
@@ -34,6 +35,7 @@ use notify_debouncer_full::notify::{
 };
 use std::{
     collections::HashMap,
+    fs,
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -926,6 +928,34 @@ impl Mount {
         Ok(())
     }
 
+    /// Enqueue an upload task for a single path, treating "task already
+    /// queued" as success.
+    ///
+    /// The same path can be discovered more than once in one batch: a create
+    /// event for a directory expands into its descendants, and any descendant
+    /// that did produce its own event in the same debounce window is already
+    /// queued by the time the expansion runs.
+    async fn enqueue_upload(&self, path: &Path) -> Result<()> {
+        match self.task_queue.enqueue(TaskPayload::upload(path)).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.downcast_ref::<TaskAlreadyQueued>().is_some() => {
+                tracing::trace!(
+                    target: "drive::commands",
+                    path = %path.display(),
+                    "Upload task already queued for path"
+                );
+                Ok(())
+            }
+            Err(err) => Err(err)
+                .with_context(|| format!("failed to enqueue upload task for {}", path.display())),
+        }
+    }
+
+    /// Whether `path` exists and is a directory.
+    fn path_is_directory(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+    }
+
     async fn process_fs_create_events(
         &self,
         path_uri_mappings: HashMap<String, PathBuf>,
@@ -940,15 +970,87 @@ impl Mount {
         );
 
         for (_remote_uri, path) in path_uri_mappings {
-            let payload = TaskPayload::upload(path.clone());
+            // A directory may arrive already populated: a whole directory moved
+            // or copied into the sync root produces one notification for the
+            // directory, with no events for the children it brought along.
+            // Schedule the directory first so its remote folder exists, then
+            // every descendant as if it had been created on its own.
+            if Self::path_is_directory(&path) {
+                self.expand_created_directory(&path).await?;
+                continue;
+            }
 
-            self.task_queue
-                .enqueue(payload)
-                .await
-                .context("Failed to enqueue upload task")?;
+            self.enqueue_upload(&path).await?;
         }
 
         Ok(())
+    }
+
+    /// Queue the upload of `directory` and of every entry below it.
+    ///
+    /// Parents are queued before their children: the upload of a directory
+    /// creates or reuses the remote folder the children are placed into, and
+    /// the task queue keeps at most one pending or running task per path.
+    async fn expand_created_directory(&self, directory: &Path) -> Result<()> {
+        self.enqueue_upload(directory).await?;
+
+        let scan = {
+            let matcher = self.ignore_matcher.read().await;
+            collect_subtree(directory, Some(&matcher))
+        };
+
+        let scan = match scan {
+            Ok(scan) => scan,
+            Err(err) => {
+                // The directory itself is already scheduled, so failing here
+                // would lose the children without retrying anything. Report and
+                // let the next sync pass reconcile the subtree instead.
+                tracing::error!(
+                    target: "drive::commands",
+                    path = %directory.display(),
+                    error = %err,
+                    "Failed to enumerate created directory, scheduling subtree sync"
+                );
+                return self.request_subtree_sync(directory, err.to_string());
+            }
+        };
+
+        tracing::info!(
+            target: "drive::commands",
+            path = %directory.display(),
+            children = scan.paths.len(),
+            ignored = scan.ignored,
+            links = scan.links,
+            too_deep = scan.too_deep,
+            "Expanding created directory into upload tasks"
+        );
+
+        for child in &scan.paths {
+            self.enqueue_upload(child).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Ask the sync engine to reconcile a directory subtree against the remote.
+    ///
+    /// Used when a created directory exists but cannot be enumerated locally,
+    /// so the children are recovered through the regular sync pass instead of
+    /// being dropped silently.
+    fn request_subtree_sync(&self, directory: &Path, reason: String) -> Result<()> {
+        self.command_tx
+            .send(MountCommand::Sync {
+                local_paths: vec![directory.to_path_buf()],
+                mode: SyncMode::FullHierarchy,
+                user_initiated: false,
+            })
+            .with_context(|| {
+                format!(
+                    "failed to request subtree sync for {} after: {}",
+                    directory.display(),
+                    reason
+                )
+            })
     }
 
     /// Process filesystem delete events by synchronizing deletions with the remote server
