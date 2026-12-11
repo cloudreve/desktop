@@ -39,8 +39,61 @@ use std::{
 };
 use tokio::sync::oneshot::Sender;
 use uuid::Uuid;
-use windows::Win32::UI::Shell::SHCNE_ATTRIBUTES;
+use windows::Win32::{Foundation::ERROR_NOT_A_CLOUD_FILE, UI::Shell::SHCNE_ATTRIBUTES};
 const PAGE_SIZE: i32 = 1000;
+
+/// What a filesystem modify event should do with the changed path.
+///
+/// A modify event has to answer two independent questions:
+///
+/// * has the local content diverged from the remote copy (in-sync state)?
+/// * should the file occupy local disk space (pin state)?
+///
+/// Content divergence always wins. A file overwritten in place by another program keeps the
+/// pin state it had before the write, so deciding on the pin state first would route a dirty
+/// file into dehydration and never upload it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModifyAction {
+    /// The local content no longer matches the remote copy: upload it.
+    Upload,
+    /// A pinned placeholder whose data is not fully present locally: hydrate it.
+    Hydrate,
+    /// An in-sync placeholder marked to be reclaimable: dehydrate it.
+    Dehydrate,
+    /// Nothing to do for this event.
+    None,
+}
+
+/// Decide how a modify event for a single file should be handled.
+fn plan_modify_action(
+    is_placeholder: bool,
+    in_sync: bool,
+    pin_state: PinState,
+    partial_on_disk: bool,
+) -> ModifyAction {
+    // Not in sync means the local content diverged from the remote copy, so it must be uploaded
+    // before any space management is considered. Dehydrating such a file fails with
+    // ERROR_NOT_A_CLOUD_FILE (0x80070178) once the rewrite dropped its placeholder identity.
+    if !in_sync {
+        return ModifyAction::Upload;
+    }
+
+    // An in-sync path is by definition a placeholder; keep the guard explicit so a future caller
+    // can never reach hydrate/dehydrate with a regular file.
+    if !is_placeholder {
+        return ModifyAction::None;
+    }
+
+    if pin_state == PinState::Pinned && partial_on_disk {
+        return ModifyAction::Hydrate;
+    }
+
+    if pin_state == PinState::Unpinned {
+        return ModifyAction::Dehydrate;
+    }
+
+    ModifyAction::None
+}
 
 /// Generate a unique filename by appending a counter suffix before the extension.
 /// For example: "document.txt" -> "document (1).txt", "document (2).txt", etc.
@@ -827,6 +880,17 @@ impl Mount {
         Ok(())
     }
 
+    /// Queue an upload task for a locally modified path, logging instead of propagating failures.
+    ///
+    /// Enqueueing is best effort here: a modify event that cannot be queued (for example because an
+    /// identical task is already pending) must not abort the remaining events in the batch.
+    async fn queue_upload_for_path(&self, path: &Path) {
+        tracing::debug!(target: "drive::commands", path = %path.display(), "Queuing upload task for modified file");
+        if let Err(e) = self.task_queue.enqueue(TaskPayload::upload(path.to_path_buf())).await {
+            tracing::error!(target: "drive::commands", path = %path.display(), error = ?e, "Failed to enqueue upload task");
+        }
+    }
+
     async fn process_fs_modify_events(
         &self,
         path_uri_mappings: HashMap<String, PathBuf>,
@@ -852,9 +916,19 @@ impl Mount {
                 continue;
             }
 
-            // For pinned file but not on disk, hydrate it
-            let pin_state = placeholder_info.pinned();
-            if pin_state == PinState::Pinned && placeholder_info.partial_on_disk() {
+            let action = plan_modify_action(
+                placeholder_info.is_placeholder(),
+                placeholder_info.in_sync(),
+                placeholder_info.pinned(),
+                placeholder_info.partial_on_disk(),
+            );
+
+            if action == ModifyAction::Upload {
+                self.queue_upload_for_path(&path).await;
+                continue;
+            }
+
+            if action == ModifyAction::Hydrate {
                 tracing::debug!(target: "drive::commands", path = %path.display(), "Hydrate pinned not on disk placeholder");
                 let mut placeholder = match OpenOptions::new().open_win32(path.as_path()) {
                     Ok(p) => p,
@@ -869,8 +943,7 @@ impl Mount {
                 }
                 tracing::trace!(target: "drive::commands", path = %path.display(), "Hydration complete");
                 _ = notify_shell_change(&path, SHCNE_ATTRIBUTES);
-                continue;
-            } else if pin_state == PinState::Unpinned {
+            } else if action == ModifyAction::Dehydrate {
                 tracing::debug!(target: "drive::commands", path = %path.display(), "Dehydrate unpinned file");
 
                 let mut placeholder = match OpenOptions::new()
@@ -894,6 +967,16 @@ impl Mount {
                         tracing::trace!(target: "drive::commands", path = %path.display(), "Dehydration complete");
                         _ = notify_shell_change(&path, SHCNE_ATTRIBUTES);
                     }
+                    Err(e) if e.code() == ERROR_NOT_A_CLOUD_FILE.to_hresult() => {
+                        // The file lost its placeholder identity, so dehydration can never succeed.
+                        // Treat it as a content change and let the upload path reconcile the entry.
+                        tracing::warn!(
+                            target: "drive::commands",
+                            path = %path.display(),
+                            "File is not a cloud placeholder, queueing upload instead of dehydration"
+                        );
+                        self.queue_upload_for_path(&path).await;
+                    }
                     Err(e) => {
                         tracing::error!(
                             target: "drive::commands",
@@ -903,26 +986,8 @@ impl Mount {
                         );
                     }
                 }
-                continue;
-            }
-
-            // General modification, quque a upload task if not exist
-            if !placeholder_info.in_sync() {
-                tracing::debug!(target: "drive::commands", path = %path.display(), "Queuing upload task for modified file");
-                let payload = TaskPayload::upload(path.clone());
-                let result = self
-                    .task_queue
-                    .enqueue(payload)
-                    .await
-                    .context("Failed to enqueue upload task");
-                if result.is_err() {
-                    tracing::error!(target: "drive::commands", path = %path.display(), error = ?result, "Failed to enqueue upload task");
-                    continue;
-                }
-                continue;
             }
         }
-
         Ok(())
     }
 
@@ -1168,5 +1233,76 @@ impl Mount {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModifyAction, plan_modify_action};
+    use crate::cfapi::placeholder::PinState;
+
+    #[test]
+    fn modified_unpinned_placeholder_is_uploaded() {
+        // Issue #66: a file overwritten in place keeps the FILE_ATTRIBUTE_UNPINNED it had before
+        // the write. Deciding on the pin state first routed it to dehydration, which fails with
+        // ERROR_NOT_A_CLOUD_FILE and silently dropped the upload.
+        assert_eq!(
+            plan_modify_action(true, false, PinState::Unpinned, false),
+            ModifyAction::Upload
+        );
+        assert_eq!(
+            plan_modify_action(true, false, PinState::Unpinned, true),
+            ModifyAction::Upload
+        );
+    }
+
+    #[test]
+    fn non_placeholder_is_uploaded_instead_of_dehydrated() {
+        assert_eq!(
+            plan_modify_action(false, false, PinState::Unspecified, false),
+            ModifyAction::Upload
+        );
+        assert_eq!(
+            plan_modify_action(false, false, PinState::Unpinned, false),
+            ModifyAction::Upload
+        );
+    }
+
+    #[test]
+    fn in_sync_unpinned_placeholder_is_still_dehydrated() {
+        // The space management path must keep working for files whose content is unchanged.
+        assert_eq!(
+            plan_modify_action(true, true, PinState::Unpinned, false),
+            ModifyAction::Dehydrate
+        );
+    }
+
+    #[test]
+    fn in_sync_pinned_partial_placeholder_is_hydrated() {
+        assert_eq!(
+            plan_modify_action(true, true, PinState::Pinned, true),
+            ModifyAction::Hydrate
+        );
+    }
+
+    #[test]
+    fn in_sync_fully_present_placeholder_is_left_alone() {
+        assert_eq!(
+            plan_modify_action(true, true, PinState::Pinned, false),
+            ModifyAction::None
+        );
+        assert_eq!(
+            plan_modify_action(true, true, PinState::Unspecified, false),
+            ModifyAction::None
+        );
+    }
+
+    #[test]
+    fn modified_pinned_placeholder_is_uploaded_before_hydrating() {
+        // A dirty file must be uploaded even when it is pinned and not fully present locally.
+        assert_eq!(
+            plan_modify_action(true, false, PinState::Pinned, true),
+            ModifyAction::Upload
+        );
     }
 }
