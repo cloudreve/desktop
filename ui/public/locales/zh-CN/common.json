@@ -1,4 +1,62 @@
 {
+  "macOS": {
+    "syncEntireDrive": "同步整个网盘",
+    "syncRequested": "已刷新「{{name}}」的远端元数据。macOS 将继续处理待同步的更改，这不代表所有传输均已完成。",
+    "notifications": {
+      "explanation": "允许系统通知后，可以接收文件编辑冲突提醒。如果之前已拒绝，macOS 要求在系统设置中手动开启。",
+      "allowed": "系统通知权限已允许。",
+      "request": "允许通知",
+      "openSettings": "打开通知设置"
+    },
+    "conflicts": {
+      "title": "同步冲突",
+      "resolve": "处理",
+      "count": "{{count}} 个文件需要处理冲突",
+      "description": "处理前已保存本地版本的私有副本。下列选项用于文件内容冲突，其他错误仍在 Finder 中显示。备份会保留在应用的共享容器中。",
+      "versions": "本地：{{local}} · 云端：{{remote}} · 云端修改时间：{{modified}}",
+      "empty": "当前没有待处理的文件内容冲突。",
+      "waiting": "正在等待 macOS 重试此文件，这不代表处理已完成。如果重试失败，可以重新选择处理方式。",
+      "backup": "显示保留的本地副本",
+      "notificationsDenied": "系统尚未允许通知。请在「系统设置 → 通知」中开启 Cloudreve。冲突仍可在此页面和 Finder 中查看。",
+      "choices": {
+        "keep_remote": "保留云端版本",
+        "overwrite_remote": "使用本地版本",
+        "save_as_new": "保留两份"
+      },
+      "confirm": {
+        "keep_remote": "用云端版本替换发生冲突的本地内容？已保存的本地私有备份会继续保留。",
+        "overwrite_remote": "用已保存的本地版本覆盖当前确认的云端版本？如果任一版本再次变化，操作将停止并要求重新确认。",
+        "save_as_new": "把已保存的本地版本以带冲突标记的新文件名上传，并在原位置保留云端版本？"
+      }
+    },
+    "activity": {
+      "upload": "已上传至服务器",
+      "download": "已下载，已交给 macOS",
+      "create_folder": "已在服务器创建文件夹",
+      "metadata": "已更新远端元数据",
+      "delete": "服务器已确认删除",
+      "reconcile": "已刷新远端元数据",
+      "conflict_resolution": "冲突处理结果已交给 macOS",
+      "uploadIdle": "当前没有正在上传的文件"
+    },
+    "managedLocation": "同步位置由 macOS 管理，网盘将显示在 Finder 的「位置」中。",
+    "systemManaged": "由 Finder 管理",
+    "finderStatus": "此窗口仅显示文件上传。下载及其他同步活动由 Finder 管理。",
+    "unavailable": "File Provider 不可用",
+    "needsEnablement": "等待启用扩展",
+    "setupTitle": "启用 Finder 集成",
+    "setupSaved": "您的授权和网盘配置已保存，无需重新登录或重复添加网盘。",
+    "enableSteps": "在系统设置中前往「通用 → 登录项与扩展 → 文件提供程序」，然后开启 Cloudreve。",
+    "enableStepsLegacy": "在系统设置中前往「隐私与安全性 → 扩展 → 文件提供程序」，然后开启 Cloudreve。",
+    "setupResume": "启用后返回 Cloudreve，设置会自动继续。您也可以稍后从「设置 → 网盘」中完成。",
+    "openSystemSettings": "打开系统设置",
+    "checkingProvider": "正在检查扩展…",
+    "recheckProvider": "重新检查",
+    "providerDisconnected": "macOS 已断开此网盘的连接，这与关闭扩展不同。请查看 Finder 中的错误提示，然后重试。",
+    "openFinder": "在 Finder 中打开",
+    "removeDriveConfirm": "断开「{{name}}」的连接？macOS 将保留已下载的文件（包括待上传的本地修改）。仅在线文件仍保留在服务器上。",
+    "limitations": "macOS 支持目前为实验性：应用或扩展运行时通过 SSE 接收远端变更，暂不支持忽略规则。弹窗记录扩展的传输，最终应用由 Finder 管理。组合修改分步执行，失败时尝试撤回；撤回未完成会在 Finder 中报告错误。"
+  },
   "addDrive": {
     "title": "添加网盘",
     "description": "输入您的 Cloudreve 站点 URL 进行连接",
@@ -37,6 +95,7 @@
     }
   },
   "popup": {
+    "statusUnavailable": "同步服务不可用",
     "allDrives": "全部",
     "newDrive": "添加网盘",
     "loading": "加载中...",

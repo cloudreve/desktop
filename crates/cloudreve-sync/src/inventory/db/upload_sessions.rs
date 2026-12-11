@@ -6,6 +6,18 @@ use diesel::prelude::*;
 use crate::inventory::schema::upload_sessions::{self, dsl as upload_sessions_dsl};
 
 impl InventoryDb {
+    /// Locate this drive's attempts even when an OS callback supplies a new temporary path.
+    pub fn get_upload_sessions_by_remote_uri(
+        &self, drive_id: &str, uri: &str,
+    ) -> Result<Vec<crate::uploader::UploadSession>> {
+        let mut connection = self.connection()?;
+        let rows = upload_sessions_dsl::upload_sessions
+            .filter(upload_sessions_dsl::drive_id.eq(drive_id))
+            .filter(upload_sessions_dsl::remote_uri.eq(uri))
+            .load::<UploadSessionQueryRow>(&mut connection)?;
+        rows.into_iter().map(crate::uploader::UploadSession::try_from).collect()
+    }
+
     /// Insert a new upload session
     pub fn insert_upload_session(&self, session: &crate::uploader::UploadSession) -> Result<()> {
         let mut conn = self.connection()?;

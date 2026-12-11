@@ -7,11 +7,14 @@ import {
   Select,
   MenuItem,
   FormControl,
+  Alert,
 } from "@mui/material";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { languages } from "../../i18n";
+import { isMacOS } from "../../utils/platform";
+import NotificationPermission from "../../common/NotificationPermission";
 
 interface SettingItemProps {
   title: string;
@@ -240,6 +243,7 @@ export default function GeneralSection() {
   const [logDir, setLogDir] = useState("");
   const [language, setLanguage] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [notificationError, setNotificationError] = useState<string | null>(null);
 
   useEffect(() => {
     const loadSettings = async () => {
@@ -296,9 +300,11 @@ export default function GeneralSection() {
     setNotifyFileConflict(checked);
     try {
       await invoke("set_notify_file_conflict", { enabled: checked });
+      setNotificationError(null);
     } catch (error) {
       console.error("Failed to change notification setting:", error);
       setNotifyFileConflict(previousValue);
+      setNotificationError(String(error));
     }
   };
 
@@ -415,14 +421,16 @@ export default function GeneralSection() {
       </SettingsGroup>
 
       <SettingsGroup title={t("settings.notificationSettings")}>
-        <SettingItem
+        {isMacOS && <Box sx={{ p: 2, pb: 0 }}><NotificationPermission /></Box>}
+        {isMacOS && notificationError && <Alert severity="warning">{notificationError}</Alert>}
+        {!isMacOS && <SettingItem
           title={t("settings.notifyCredentialExpired")}
           description={t("settings.notifyCredentialExpiredDescription")}
           checked={notifyCredentialExpired}
           onChange={handleNotifyCredentialExpiredChange}
           disabled={loading}
           isLast={false}
-        />
+        />}
         <SettingItem
           title={t("settings.notifyFileConflict")}
           description={t("settings.notifyFileConflictDescription")}

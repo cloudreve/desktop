@@ -14,6 +14,7 @@ import AboutSection from "./AboutSection";
 import HardDrive from "../../common/icons/HardDrive";
 import { default as SettingsIcon } from "../../common/icons/Settings";
 import Info from "../../common/icons/Info";
+import { isMacOS } from "../../utils/platform";
 
 type SettingsSection = "drives" | "general" | "about";
 
@@ -53,6 +54,7 @@ export default function Settings() {
       <Box
         sx={{
           width: 200,
+          pt: isMacOS ? "32px" : 0,
           borderRight: 1,
           borderColor: "divider",
           display: "flex",
@@ -63,6 +65,7 @@ export default function Settings() {
               : theme.palette.grey[900],
         }}
       >
+        {isMacOS && <Box data-tauri-drag-region sx={{ position: "fixed", top: 0, left: 0, width: 200, height: 32 }} />}
         {/* Title with drag region */}
         <Box
           data-tauri-drag-region

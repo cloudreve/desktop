@@ -49,6 +49,7 @@
     },
     "dialog:allow-open",
     "dialog:allow-ask",
-    "os:allow-version"
+    "os:allow-version",
+    "os:allow-platform"
   ]
 }

@@ -12,7 +12,7 @@ export interface DriveInfo {
   capacity?: CapacitySummary;
 }
 
-export type DriveStatus = "active" | "event_push_lost" | "credential_expired";
+export type DriveStatus = "active" | "event_push_lost" | "credential_expired" | "system_managed" | "unavailable" | "needs_enablement";
 
 export interface CapacitySummary {
   total: number;

@@ -1,4 +1,5 @@
 use crate::AppStateHandle;
+#[cfg(not(target_os = "macos"))]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::{Duration, Utc};
 use cloudreve_sync::{
@@ -7,17 +8,158 @@ use cloudreve_sync::{
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
 use tauri::{
-    utils::{config::WindowEffectsConfig, WindowEffect},
     webview::WebviewWindowBuilder,
     AppHandle, Manager, State, WebviewUrl,
 };
+use tauri::utils::{config::WindowEffectsConfig, WindowEffect};
+#[cfg(windows)]
 use tauri_plugin_frame::WebviewWindowExt;
 use tauri_plugin_positioner::{Position, WindowExt};
 use uuid::Uuid;
+#[cfg(windows)]
 use windows::ApplicationModel::{StartupTask, StartupTaskState};
 
 /// Result type for Tauri commands
 type CommandResult<T> = Result<T, String>;
+
+#[tauri::command]
+pub async fn sync_provider_drive(state: State<'_, AppStateHandle>, drive_id: String) -> CommandResult<()> {
+    #[cfg(target_os = "macos")]
+    { state.require()?.drive_manager.sync_drive(&drive_id).await.map_err(|error| format!("{error:#}")) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = (state, drive_id); Err("File Provider is only available on macOS".into()) }
+}
+
+#[tauri::command]
+pub async fn list_provider_conflicts(state: State<'_, AppStateHandle>) -> CommandResult<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    { serde_json::to_value(state.require()?.drive_manager.conflicts().map_err(|e| e.to_string())?).map_err(|e| e.to_string()) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = state; Err("File Provider is only available on macOS".into()) }
+}
+
+#[tauri::command]
+pub async fn resolve_provider_conflict(state: State<'_, AppStateHandle>, drive_id: String, item_id: String, conflict_id: String, choice: String) -> CommandResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let choice = serde_json::from_value(serde_json::json!(choice)).map_err(|e| e.to_string())?;
+        state.require()?.drive_manager.resolve_conflict(&drive_id, item_id, conflict_id, choice).await.map_err(|e| format!("{e:#}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = (state, drive_id, item_id, conflict_id, choice); Err("File Provider is only available on macOS".into()) }
+}
+
+#[tauri::command]
+pub async fn enable_provider_notifications() -> CommandResult<bool> {
+    #[cfg(target_os = "macos")]
+    { cloudreve_file_provider::native::call_async(serde_json::json!({ "kind": "notification_permission" })).await.map_err(|e| e.to_string()) }
+    #[cfg(not(target_os = "macos"))]
+    { Err("File Provider is only available on macOS".into()) }
+}
+
+#[tauri::command]
+pub async fn provider_notification_status() -> CommandResult<String> {
+    #[cfg(target_os = "macos")]
+    { cloudreve_file_provider::native::call_async(serde_json::json!({ "kind": "notification_status" })).await.map_err(|e| e.to_string()) }
+    #[cfg(not(target_os = "macos"))]
+    { Err("File Provider is only available on macOS".into()) }
+}
+
+#[tauri::command]
+pub async fn open_notification_settings() -> CommandResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        cloudreve_file_provider::native::call_async::<bool>(serde_json::json!({ "kind": "notification_settings" })).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    { Err("File Provider is only available on macOS".into()) }
+}
+
+#[tauri::command]
+pub async fn open_conflict_backup(state: State<'_, AppStateHandle>, drive_id: String, item_id: String, conflict_id: String) -> CommandResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = state.require()?.drive_manager.conflict_backup(&drive_id, &item_id, &conflict_id).map_err(|e| e.to_string())?;
+        showfile::show_path_in_file_manager(path);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = (state, drive_id, item_id, conflict_id); Err("File Provider is only available on macOS".into()) }
+}
+
+#[tauri::command]
+pub async fn reveal_provider_item(state: State<'_, AppStateHandle>, drive_id: String, item_id: String) -> CommandResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if !state.require()?.drive_manager.list_drives().await.map_err(|e| e.to_string())?.iter().any(|drive| drive.id == drive_id) {
+            return Err("Unknown drive".into());
+        }
+        cloudreve_file_provider::native::call_async::<bool>(serde_json::json!({
+            "kind": "reveal_item", "id": drive_id, "item": item_id,
+        })).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = (state, drive_id, item_id); Err("File Provider is only available on macOS".into()) }
+}
+
+#[tauri::command]
+pub async fn show_conflicts_window(app: AppHandle) -> CommandResult<()> {
+    show_conflicts_window_impl(&app).map_err(|error| error.to_string())
+}
+
+pub fn show_conflicts_window_impl(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("conflicts") {
+        window.show()?;
+        window.unminimize()?;
+        return window.set_focus();
+    }
+    let builder = WebviewWindowBuilder::new(app, "conflicts", WebviewUrl::App(get_url_with_lang("index.html/#/conflicts").into()))
+        .title("Cloudreve").inner_size(640.0, 560.0).min_inner_size(500.0, 400.0).visible(false);
+    let window = builder.build()?;
+    window.center()?;
+    window.show()?;
+    window.set_focus()
+}
+
+#[tauri::command]
+pub fn ensure_sync_service_ready(state: State<'_, AppStateHandle>) -> CommandResult<()> {
+    state.require().map(|_| ())
+}
+
+#[tauri::command]
+pub async fn check_file_provider_setup(
+    state: State<'_, AppStateHandle>,
+    drive_id: String,
+) -> CommandResult<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = state.require()?.drive_manager.check_provider_setup(&drive_id)
+            .await.map_err(|e| format!("{e:#}"))?;
+        Ok(serde_json::json!(status))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, drive_id);
+        Err("File Provider is only available on macOS".into())
+    }
+}
+
+#[tauri::command]
+pub async fn open_file_provider_settings() -> CommandResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        cloudreve_file_provider::native::call_async::<bool>(
+            serde_json::json!({ "kind": "provider_settings" }),
+        ).await.map_err(|e| format!("{e:#}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("File Provider is only available on macOS".into())
+    }
+}
 
 /// Check if a path is a root drive (e.g., "C:\", "D:\", "E:\")
 fn is_root_drive(path: &str) -> bool {
@@ -36,7 +178,7 @@ fn is_root_drive(path: &str) -> bool {
 }
 
 /// Get the URL with language query parameter appended
-fn get_url_with_lang(base_path: &str) -> String {
+pub(crate) fn get_url_with_lang(base_path: &str) -> String {
     let locale = crate::get_effective_locale();
     if base_path.contains('?') {
         format!("{}&lng={}", base_path, locale)
@@ -61,10 +203,11 @@ pub async fn is_dir_empty(path: String) -> CommandResult<bool> {
 /// List all configured drives
 #[tauri::command]
 pub async fn list_drives(state: State<'_, AppStateHandle>) -> CommandResult<Vec<DriveConfig>> {
-    let app_state = state
-        .get()
-        .ok_or_else(|| "App not yet initialized".to_string())?;
-    Ok(app_state.drive_manager.list_drives().await)
+    let app_state = state.require()?;
+    #[cfg(windows)]
+    { Ok(app_state.drive_manager.list_drives().await) }
+    #[cfg(target_os = "macos")]
+    { app_state.drive_manager.list_drives().await.map_err(|e| e.to_string()) }
 }
 
 #[derive(serde::Deserialize)]
@@ -87,9 +230,7 @@ pub async fn add_drive(
     state: State<'_, AppStateHandle>,
     config: AddDriveArgs,
 ) -> CommandResult<String> {
-    let app_state = state
-        .get()
-        .ok_or_else(|| "App not yet initialized".to_string())?;
+    let app_state = state.require()?;
 
     // Validate local_path for new drives (not for reauthorization)
     if config.drive_id.is_none() && is_root_drive(&config.local_path) {
@@ -124,6 +265,7 @@ pub async fn add_drive(
             .map_err(|e| e.to_string())?;
 
         // Persist drive configurations
+        #[cfg(windows)]
         app_state
             .drive_manager
             .persist()
@@ -157,9 +299,10 @@ pub async fn add_drive(
         .drive_manager
         .add_drive(drive_config)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{e:#}"))?;
 
     // Persist drive configurations
+    #[cfg(windows)]
     app_state
         .drive_manager
         .persist()
@@ -175,9 +318,7 @@ pub async fn remove_drive(
     state: State<'_, AppStateHandle>,
     drive_id: String,
 ) -> CommandResult<Option<DriveConfig>> {
-    let app_state = state
-        .get()
-        .ok_or_else(|| "App not yet initialized".to_string())?;
+    let app_state = state.require()?;
 
     let result = app_state
         .drive_manager
@@ -186,6 +327,7 @@ pub async fn remove_drive(
         .map_err(|e| e.to_string())?;
 
     // Persist drive configurations after removal
+    #[cfg(windows)]
     app_state
         .drive_manager
         .persist()
@@ -201,9 +343,7 @@ pub async fn get_ignore_patterns(
     state: State<'_, AppStateHandle>,
     drive_id: String,
 ) -> CommandResult<Vec<String>> {
-    let app_state = state
-        .get()
-        .ok_or_else(|| "App not yet initialized".to_string())?;
+    let app_state = state.require()?;
     app_state
         .drive_manager
         .get_ignore_patterns(&drive_id)
@@ -218,9 +358,7 @@ pub async fn set_ignore_patterns(
     drive_id: String,
     patterns: Vec<String>,
 ) -> CommandResult<()> {
-    let app_state = state
-        .get()
-        .ok_or_else(|| "App not yet initialized".to_string())?;
+    let app_state = state.require()?;
 
     app_state
         .drive_manager
@@ -228,6 +366,7 @@ pub async fn set_ignore_patterns(
         .await
         .map_err(|e| e.to_string())?;
 
+    #[cfg(windows)]
     app_state
         .drive_manager
         .persist()
@@ -243,9 +382,7 @@ pub async fn get_sync_status(
     state: State<'_, AppStateHandle>,
     drive_id: String,
 ) -> CommandResult<serde_json::Value> {
-    let app_state = state
-        .get()
-        .ok_or_else(|| "App not yet initialized".to_string())?;
+    let app_state = state.require()?;
     app_state
         .drive_manager
         .get_sync_status(&drive_id)
@@ -259,9 +396,7 @@ pub async fn get_status_summary(
     state: State<'_, AppStateHandle>,
     drive_id: Option<String>,
 ) -> CommandResult<StatusSummary> {
-    let app_state = state
-        .get()
-        .ok_or_else(|| "App not yet initialized".to_string())?;
+    let app_state = state.require()?;
     app_state
         .drive_manager
         .get_status_summary(drive_id.as_deref())
@@ -272,9 +407,7 @@ pub async fn get_status_summary(
 /// Get all drives with their status information for the settings UI
 #[tauri::command]
 pub async fn get_drives_info(state: State<'_, AppStateHandle>) -> CommandResult<Vec<DriveInfo>> {
-    let app_state = state
-        .get()
-        .ok_or_else(|| "App not yet initialized".to_string())?;
+    let app_state = state.require()?;
     app_state
         .drive_manager
         .get_drives_info()
@@ -282,23 +415,31 @@ pub async fn get_drives_info(state: State<'_, AppStateHandle>) -> CommandResult<
         .map_err(|e| e.to_string())
 }
 
-/// File icon response containing base64 encoded RGBA pixel data
+/// Native icon pixels on Windows, or a PNG type icon on macOS.
 #[derive(serde::Serialize)]
-pub struct FileIconResponse {
-    /// Base64 encoded RGBA pixel data
-    pub data: String,
-    /// Icon width in pixels
-    pub width: u32,
-    /// Icon height in pixels
-    pub height: u32,
+#[serde(untagged)]
+pub enum FileIconResponse {
+    #[cfg(not(target_os = "macos"))]
+    Rgba { data: String, width: u32, height: u32 },
+    #[cfg(target_os = "macos")]
+    Png { png: String },
 }
 
 /// Get file icon for a given path
-/// Returns base64 encoded RGBA pixel data with dimensions
 #[tauri::command]
 pub async fn get_file_icon(path: String, size: Option<u16>) -> CommandResult<FileIconResponse> {
     let icon_size = size.unwrap_or(32);
 
+    #[cfg(target_os = "macos")]
+    {
+        let name = std::path::Path::new(&path).file_name().and_then(|name| name.to_str()).ok_or("Invalid filename")?;
+        let png = cloudreve_file_provider::native::call_async(serde_json::json!({
+            "kind": "file_type_icon", "name": name, "size": icon_size,
+        })).await.map_err(|e| e.to_string())?;
+        Ok(FileIconResponse::Png { png })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     // Run the blocking icon retrieval in a separate thread
     let result =
         tokio::task::spawn_blocking(move || file_icon_provider::get_file_icon(&path, icon_size))
@@ -306,71 +447,22 @@ pub async fn get_file_icon(path: String, size: Option<u16>) -> CommandResult<Fil
             .map_err(|e| format!("Task join error: {}", e))?
             .map_err(|e| format!("Failed to get file icon: {:?}", e))?;
 
-    Ok(FileIconResponse {
+    Ok(FileIconResponse::Rgba {
         data: BASE64.encode(&result.pixels),
         width: result.width,
         height: result.height,
     })
+    }
 }
 
 /// Show or create the main window (positioned at tray center)
 pub fn show_main_window(app: &AppHandle) {
-    show_main_window_at_position(app, Position::TrayCenter);
+    crate::popup::show(app, false);
 }
 
-/// Show or create the main window (positioned at bottom right)
+/// Show or create the main window centered on the screen.
 pub fn show_main_window_center(app: &AppHandle) {
-    show_main_window_at_position(app, Position::Center);
-}
-
-/// Internal function to show or create the main window at a specific position
-fn show_main_window_at_position(app: &AppHandle, position: Position) {
-    // Check if window already exists
-    if let Some(window) = app.get_webview_window("main_popup") {
-        let _ = window.move_window(position);
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-        return;
-    }
-
-    // Create new main window
-    match WebviewWindowBuilder::new(
-        app,
-        "main_popup",
-        WebviewUrl::App(get_url_with_lang("index.html/#/popup").into()),
-    )
-    .title("Cloudreve")
-    .inner_size(370.0, 530.0)
-    .resizable(false)
-    .visible(false)
-    .decorations(false)
-    .skip_taskbar(true)
-    .minimizable(false)
-    .build()
-    {
-        Ok(window) => {
-            // Set up close request handler for fast popup launch
-            let window_clone = window.clone();
-            window.on_window_event(move |event| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    // Check if fast popup launch is enabled
-                    if ConfigManager::get().fast_popup_launch() {
-                        // Prevent default close behavior and hide window instead
-                        api.prevent_close();
-                        let _ = window_clone.hide();
-                    }
-                }
-            });
-
-            let _ = window.move_window(position);
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-        Err(e) => {
-            tracing::error!(target: "main_popup", error = %e, "Failed to create main window");
-        }
-    }
+    crate::popup::show(app, true);
 }
 
 /// Show a file in the system file explorer (Windows Explorer, Finder, etc.)
@@ -378,6 +470,28 @@ fn show_main_window_at_position(app: &AppHandle, position: Position) {
 #[tauri::command]
 pub async fn show_file_in_explorer(path: String) -> CommandResult<()> {
     showfile::show_path_in_file_manager(&path);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_drive(state: State<'_, AppStateHandle>, drive_id: String) -> CommandResult<()> {
+    let app_state = state.require()?;
+    #[cfg(target_os = "macos")]
+    {
+        let drives = app_state.drive_manager.list_drives().await.map_err(|e| e.to_string())?;
+        if !drives.iter().any(|drive| drive.id == drive_id) {
+            return Err("Unknown drive".into());
+        }
+        cloudreve_file_provider::native::call_async::<bool>(
+            serde_json::json!({ "kind": "open", "id": drive_id }),
+        ).await.map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        let drive = app_state.drive_manager.list_drives().await.into_iter()
+            .find(|drive| drive.id == drive_id).ok_or_else(|| "Unknown drive".to_string())?;
+        showfile::show_path_in_file_manager(drive.sync_path);
+    }
     Ok(())
 }
 
@@ -433,6 +547,7 @@ fn show_drive_window_internal(app: &AppHandle, title: &str, url_path: &str) {
     }
 
     // Create new window with mica effect
+    #[cfg(windows)]
     let effects = WindowEffectsConfig {
         effects: vec![WindowEffect::Mica, WindowEffect::Acrylic],
         state: None,
@@ -445,20 +560,31 @@ fn show_drive_window_internal(app: &AppHandle, title: &str, url_path: &str) {
         .inner_size(470.0, 630.0)
         .resizable(false)
         .visible(false)
-        .transparent(true)
-        .effects(effects)
         .decorations(false)
         .minimizable(false);
+
+    #[cfg(windows)]
+    let builder = builder.transparent(true).effects(effects);
 
     // Platform-specific: title_bar_style and hidden_title are macOS-only
     #[cfg(target_os = "macos")]
     let builder = builder
+        .decorations(true)
+        .minimizable(true)
         .title_bar_style(TitleBarStyle::Overlay)
-        .hidden_title(true);
+        .hidden_title(true)
+        .transparent(true)
+        .effects(WindowEffectsConfig {
+            effects: vec![WindowEffect::UnderWindowBackground],
+            state: Some(tauri::utils::WindowEffectState::Active),
+            radius: None,
+            color: None,
+        });
 
     match builder.build() {
         Ok(window) => {
             let _ = window.move_window(Position::Center);
+            #[cfg(windows)]
             let _ = window.create_overlay_titlebar();
             let _ = window.show();
             let _ = window.set_focus();
@@ -502,12 +628,14 @@ pub fn show_settings_window_impl(app: &AppHandle) {
     // Platform-specific: title_bar_style and hidden_title are macOS-only
     #[cfg(target_os = "macos")]
     let builder = builder
+        .decorations(true)
         .title_bar_style(TitleBarStyle::Overlay)
         .hidden_title(true);
 
     match builder.build() {
         Ok(window) => {
             let _ = window.move_window(Position::Center);
+            #[cfg(windows)]
             let _ = window.create_overlay_titlebar();
             let _ = window.show();
             let _ = window.set_focus();
@@ -519,10 +647,12 @@ pub fn show_settings_window_impl(app: &AppHandle) {
 }
 
 /// The TaskId defined in AppxManifest.xml for the startup task
+#[cfg(windows)]
 const STARTUP_TASK_ID: &str = "cloudreve";
 
 /// Get whether auto-start is enabled using Windows StartupTask API
 #[tauri::command]
+#[cfg(windows)]
 pub async fn get_auto_start_enabled() -> CommandResult<bool> {
     tokio::task::spawn_blocking(|| {
         let task_id: windows::core::HSTRING = STARTUP_TASK_ID.into();
@@ -546,6 +676,7 @@ pub async fn get_auto_start_enabled() -> CommandResult<bool> {
 
 /// Set auto-start configuration using Windows StartupTask API
 #[tauri::command]
+#[cfg(windows)]
 pub async fn set_auto_start(enabled: bool) -> CommandResult<bool> {
     tokio::task::spawn_blocking(move || {
         let task_id: windows::core::HSTRING = STARTUP_TASK_ID.into();
@@ -574,6 +705,20 @@ pub async fn set_auto_start(enabled: bool) -> CommandResult<bool> {
     })
     .await
     .map_err(|e| format!("Task join error: {}", e))?
+}
+
+#[tauri::command]
+#[cfg(target_os = "macos")]
+pub async fn get_auto_start_enabled() -> CommandResult<bool> {
+    cloudreve_file_provider::native::call_async(serde_json::json!({ "kind": "auto_start" }))
+        .await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[cfg(target_os = "macos")]
+pub async fn set_auto_start(enabled: bool) -> CommandResult<bool> {
+    cloudreve_file_provider::native::call_async(serde_json::json!({ "kind": "auto_start", "enabled": enabled }))
+        .await.map_err(|e| e.to_string())
 }
 
 /// Set notification settings for credential expiry
@@ -689,6 +834,9 @@ pub async fn open_log_folder() -> CommandResult<()> {
         std::fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
     }
 
+    #[cfg(windows)]
     showfile::show_path_in_file_manager(format!("{}\\", log_dir.display()));
+    #[cfg(target_os = "macos")]
+    showfile::show_path_in_file_manager(log_dir);
     Ok(())
 }

@@ -36,6 +36,8 @@ pub struct UploaderConfig {
     pub retry_max_delay: Duration,
     /// Request timeout for chunk uploads
     pub request_timeout: Duration,
+    /// Opt in when the caller must interrupt an in-flight request on cancellation.
+    pub interrupt_active_chunks: bool,
 }
 
 impl Default for UploaderConfig {
@@ -45,6 +47,7 @@ impl Default for UploaderConfig {
             retry_base_delay: Duration::from_secs(1),
             retry_max_delay: Duration::from_secs(30),
             request_timeout: Duration::from_secs(60),
+            interrupt_active_chunks: false,
         }
     }
 }
@@ -84,6 +87,7 @@ pub struct Uploader {
     config: UploaderConfig,
     /// Cancellation token for stopping uploads
     cancel_token: CancellationToken,
+    retain_failed_session: bool,
 }
 
 impl Uploader {
@@ -104,12 +108,19 @@ impl Uploader {
             inventory,
             config,
             cancel_token: CancellationToken::new(),
+            retain_failed_session: false,
         }
     }
 
     /// Create uploader with a custom cancellation token
     pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
         self.cancel_token = token;
+        self
+    }
+
+    /// File Provider retries can use different temporary paths and need durable cleanup recovery.
+    pub fn with_failed_session_recovery(mut self) -> Self {
+        self.retain_failed_session = true;
         self
     }
 
@@ -197,13 +208,18 @@ impl Uploader {
                     error = %e,
                     "Upload failed"
                 );
-                if let Err(e) = self.delete_remote_session(&session).await {
+                if let Err(cleanup_error) = self.delete_remote_session(&session).await {
                     warn!(
                         target: "uploader",
                         local_path = %params.local_path.display(),
-                        error = %e,
+                        error = %cleanup_error,
                         "Failed to delete remote upload session"
                     );
+                    if self.retain_failed_session {
+                        return Err(anyhow::anyhow!(
+                            "{e}. Cannot cancel upload session: {cleanup_error}; session retained for recovery"
+                        ));
+                    }
                 }
                 // Clean up session from database
                 self.cleanup_session(&session).await?;

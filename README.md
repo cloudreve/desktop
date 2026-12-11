@@ -2,50 +2,38 @@
 
 ![Hero Image](docs/hero.png)
 
-<p>
-  <a href="https://apps.microsoft.com/store/detail/9p3gh5rnnzfd">
-    <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200"/>
-  </a>
-</p>
+A cross-platform desktop client for [Cloudreve](https://github.com/cloudreve/Cloudreve) cloud storage, built with Tauri and React. Provides native on-demand file synchronization via the **Windows Cloud Files API (CFAPI)** on Windows and **Apple File Provider** on macOS.
 
-A Windows desktop client for [Cloudreve](https://github.com/cloudreve/Cloudreve) cloud storage, built with Tauri and React. Provides seamless file synchronization using the Windows Cloud Files API.
+## Download
+
+| Platform | System Requirements | Download |
+|---|---|---|
+| **Windows** | Windows 10 1903 (build 18362) or later (x64 / ARM64) |   <a href="https://apps.microsoft.com/store/detail/9p3gh5rnnzfd"> <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="180"/></a> |
+| **macOS** | macOS 13.0 (Ventura) or later (Apple Silicon / Intel) | [GitHub Releases](https://github.com/cloudreve/desktop/releases) |
+
 
 ## Features
 
-- Real-time bidirectional file synchronization
-- On-demand file hydration (files download only when accessed)
-- Windows Explorer integration (context menus, thumbnails, custom states)
-- Multiple storage provider support, aligned with Cloudreve server
-- System tray application
+- **Real-time bidirectional sync** powered by Cloudreve SSE events
+- **On-demand file hydration & eviction** — browse your entire cloud drive locally while downloading files only when opened
+- **Native Explorer & Finder integration**
+  - **Windows Explorer**: context menus, cloud thumbnails, and custom sync states
+  - **macOS Finder**: state badges (shared, no access, conflict), scoped manual sync actions, View online, conflict resolution, and native menu-bar popover
+- **Multi-provider uploads** aligned with Cloudreve server (local, S3, OneDrive, Qiniu, Upyun, and encrypted storage)
+- **System tray / menu bar app** with upload progress and multi-drive management
 
-## Prerequisites
+## Building from Source
 
-### For Users
+### Windows
 
-- Windows 10 version 1903 (build 18362) or later
-- A Cloudreve server instance
+#### Prerequisites
 
-### For Developers
-
-- **Windows 10/11** with [Developer Mode enabled](https://learn.microsoft.com/en-us/windows/apps/get-started/enable-your-device-for-development)
-- **Rust** toolchain (install via [rustup](https://rustup.rs/))
+- **Windows 10/11** with [Developer Mode enabled](https://learn.microsoft.com/en-us/windows/apps/get-started/enable-your-device-for-development) (`Settings → Privacy & security → For developers → Developer Mode`)
+- **Rust** toolchain ([rustup](https://rustup.rs/)), with targets `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`
 - **Node.js** 18+ and **Yarn**
 - **Windows SDK** (for MSIX packaging)
 
-Enable Developer Mode:
-```
-Settings → Privacy & security → For developers → Developer Mode → On
-```
-
-Install Rust targets for cross-compilation:
-```powershell
-rustup target add x86_64-pc-windows-msvc
-rustup target add aarch64-pc-windows-msvc
-```
-
-## Build & Run
-
-### Quick Start (Development)
+#### Development & Build
 
 ```powershell
 # Install frontend dependencies
@@ -53,91 +41,74 @@ cd ui
 yarn install
 cd ..
 
-# Run in development mode with hot reload
+# Development mode with hot reload
 cargo tauri dev
-```
 
-### Release Build
-
-```powershell
+# Release binary (target/release/cloudreve-desktop.exe)
 cargo tauri build
 ```
 
-The built binary will be at `target/release/cloudreve-desktop.exe`.
+#### MSIX Registration & Packaging
 
-## Development Installation (Full Feature Testing)
-
-The basic `cargo tauri dev/build` only produces the binary. For testing **shell integration features** (context menus, thumbnails, cloud file states), you need to register the app as an MSIX package.
-
-### Using dev-install.ps1
+Basic `cargo tauri dev/build` produces only the standalone binary. To test Windows Explorer shell integration (context menus, thumbnails, cloud file states), register as an MSIX package:
 
 ```powershell
-# Build and register for development
+# Build and register for local development
 .\dev-install.ps1
 
-# Skip build if binary already exists
-.\dev-install.ps1 -SkipBuild
-
-# Use custom version
-.\dev-install.ps1 -Version "0.2.0"
-```
-
-This script will:
-1. Build the Tauri application (release mode)
-2. Copy the binary to `package/`
-3. Update `AppxManifest.xml` with correct architecture and version
-4. Register the package with `Add-AppxPackage -Register`
-
-### Unregister Development Package
-
-```powershell
+# Unregister development package
 Get-AppxPackage *Cloudreve* | Remove-AppxPackage
-```
 
-## Building MSIX Packages
-
-For distribution, use `build-msix.ps1` to create signed MSIX packages.
-
-```powershell
-# Build for both x64 and ARM64, create bundle
+# Build distribution MSIX packages (x64, arm64, and bundle) into dist/
 .\build-msix.ps1
-
-# Build for specific architecture
 .\build-msix.ps1 -Arch x64
 .\build-msix.ps1 -Arch arm64
-
-# Skip build (use existing binaries)
-.\build-msix.ps1 -SkipBuild
-
-# Custom version
-.\build-msix.ps1 -Version "1.0.0"
 ```
 
-Output files:
-```
-dist/
-├── Cloudreve.x64.msix
-├── Cloudreve.arm64.msix
-└── Cloudreve.msixbundle
+### macOS
+
+#### Prerequisites
+
+- **macOS 13.0+** with Xcode (or Apple Command Line Tools for unsigned builds)
+- **Rust** 1.89+ (`rustup target add aarch64-apple-darwin x86_64-apple-darwin` for Intel / Universal builds)
+- **Node.js** 18+, **Yarn**, and **Tauri CLI 2.11+** (`cargo install tauri-cli --version '^2.11'`)
+
+#### Build & Packaging
+
+Plain `cargo tauri dev` does not embed or sign the File Provider extension. Use `macos/build.sh` to build the complete `.app` bundle:
+
+```bash
+# Install frontend dependencies
+yarn --cwd ui install
+
+# Unsigned debug build (UI preview only; File Provider requires signing)
+bash macos/build.sh --unsigned --debug
+
+# Signed release build
+export CLOUDREVE_SIGNING_IDENTITY="Developer ID Application: Example (TEAMID)"
+export CLOUDREVE_TEAM_ID="TEAMID"
+export CLOUDREVE_BUNDLE_ID="org.cloudreve.desktop"
+export CLOUDREVE_APP_GROUP="TEAMID.org.cloudreve.desktop"
+export CLOUDREVE_RUST_TARGET="universal-apple-darwin"   # or aarch64-apple-darwin / x86_64-apple-darwin
+bash macos/build.sh
 ```
 
-### Requirements for MSIX Building
-
-- Windows SDK with `makeappx.exe` (automatically detected)
-- For Store submission, packages must be signed with a certificate
+See [docs/macos.md](docs/macos.md) for local Xcode development signing, Intel / Universal cross-compilation, notarization, and GitHub Release DMG packaging.
 
 ## Project Structure
 
 ```
-├── src-tauri/           # Tauri application shell
+├── src-tauri/                    # Tauri desktop application shell
 ├── crates/
-│   ├── cloudreve-sync/  # Core sync service
-│   ├── cloudreve-api/   # REST client for Cloudreve server
-│   └── win32_notif/     # Windows notification utilities
-├── ui/                  # React frontend (Vite + MUI)
-├── package/             # MSIX packaging assets
-├── dev-install.ps1      # Dev build + register script
-└── build-msix.ps1       # Production MSIX builder
+│   ├── cloudreve-sync/           # Core sync engine, uploader, and Windows CFAPI integration
+│   ├── cloudreve-api/            # Cloudreve REST & SSE client
+│   ├── cloudreve-file-provider/  # macOS File Provider backend and native host bridge
+│   └── win32_notif/              # Windows toast notifications
+├── macos/                        # Swift File Provider extension, entitlements, and bundle script
+├── ui/                           # React frontend (Vite + MUI)
+├── package/                      # Windows MSIX packaging assets
+├── dev-install.ps1               # Windows dev build + MSIX registration
+└── build-msix.ps1                # Windows MSIX bundle builder
 ```
 
 ## License

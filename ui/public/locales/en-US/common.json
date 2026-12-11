@@ -1,4 +1,62 @@
 {
+  "macOS": {
+    "syncEntireDrive": "Sync entire drive",
+    "syncRequested": "Remote metadata for “{{name}}” has been refreshed. macOS will continue processing pending changes; this does not confirm that all transfers are complete.",
+    "notifications": {
+      "explanation": "Allow system notifications to receive file-edit conflict alerts. If permission was previously denied, macOS requires enabling it in System Settings.",
+      "allowed": "System notification permission is allowed.",
+      "request": "Allow notifications",
+      "openSettings": "Open notification settings"
+    },
+    "conflicts": {
+      "title": "Sync conflicts",
+      "resolve": "Resolve",
+      "count": "{{count}} file(s) need a conflict decision",
+      "description": "A private copy of the local version is preserved before any decision. Choices apply to file-content conflicts only; other errors remain visible in Finder. Backups are retained in the app's shared container.",
+      "versions": "Local: {{local}} · Remote: {{remote}} · Remote modified: {{modified}}",
+      "empty": "No pending file-content conflicts.",
+      "waiting": "Waiting for macOS to retry this file. This is not a completion confirmation. If retrying failed, choose an action again.",
+      "backup": "Show preserved local copy",
+      "notificationsDenied": "Notifications are not allowed. Enable Cloudreve in System Settings → Notifications. Conflicts remain available here and in Finder.",
+      "choices": {
+        "keep_remote": "Keep remote",
+        "overwrite_remote": "Use local version",
+        "save_as_new": "Keep both"
+      },
+      "confirm": {
+        "keep_remote": "Replace the conflicted local contents with the remote version? A private backup of the local version will be retained.",
+        "overwrite_remote": "Upload the preserved local version over the reviewed remote version? If either version has changed again, the action will stop for review.",
+        "save_as_new": "Upload the preserved local version under a separate conflict filename and keep the remote version at the original location?"
+      }
+    },
+    "activity": {
+      "upload": "Uploaded to server",
+      "download": "Downloaded; handed to macOS",
+      "create_folder": "Folder created on server",
+      "metadata": "Remote metadata updated",
+      "delete": "Remote deletion acknowledged",
+      "reconcile": "Remote metadata refreshed",
+      "conflict_resolution": "Conflict decision handed to macOS",
+      "uploadIdle": "No files are currently uploading"
+    },
+    "managedLocation": "macOS manages the sync location. Your drive will appear in Finder under Locations.",
+    "systemManaged": "Managed by Finder",
+    "finderStatus": "This window shows file uploads. Finder manages downloads and other synchronization activity.",
+    "unavailable": "File Provider unavailable",
+    "needsEnablement": "Waiting for extension approval",
+    "setupTitle": "Enable Finder integration",
+    "setupSaved": "Your authorization and drive have been saved. There is no need to sign in or add this drive again.",
+    "enableSteps": "In System Settings, go to General → Login Items & Extensions → File Providers, then enable Cloudreve.",
+    "enableStepsLegacy": "In System Settings, go to Privacy & Security → Extensions → File Providers, then enable Cloudreve.",
+    "setupResume": "Return to Cloudreve after enabling the extension. Setup will continue automatically. You can also finish later from Settings → Drives.",
+    "openSystemSettings": "Open System Settings",
+    "checkingProvider": "Checking extension…",
+    "recheckProvider": "Check again",
+    "providerDisconnected": "macOS has disconnected this drive. This is different from disabling the extension. Check Finder for an error message, then try again.",
+    "openFinder": "Open in Finder",
+    "removeDriveConfirm": "Disconnect \"{{name}}\"? macOS will preserve downloaded files, including pending local edits. Online-only files remain on the server.",
+    "limitations": "Experimental macOS support: remote changes arrive through SSE while the app or extension is running. Ignore rules are unavailable. The popup records provider transfers; Finder controls final application. Combined changes run in steps; failures trigger rollback, and incomplete rollback is reported in Finder."
+  },
   "addDrive": {
     "title": "Add Drive",
     "description": "Enter your Cloudreve site URL to connect",
@@ -37,6 +95,7 @@
     }
   },
   "popup": {
+    "statusUnavailable": "Sync service unavailable",
     "allDrives": "All",
     "newDrive": "New Drive",
     "loading": "Loading...",

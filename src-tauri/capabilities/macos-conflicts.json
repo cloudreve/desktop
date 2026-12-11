@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "macos-conflicts",
+  "description": "Focus events and confirmation dialogs for macOS content-conflict recovery.",
+  "platforms": ["macOS"],
+  "windows": ["conflicts"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-message",
+    "os:allow-version",
+    "os:allow-platform"
+  ]
+}

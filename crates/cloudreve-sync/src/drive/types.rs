@@ -1,7 +1,18 @@
-use crate::drive::mounts::DriveConfig;
+use crate::drive::config::DriveConfig;
 use crate::inventory::TaskRecord;
 use crate::tasks::TaskProgress;
 use serde::{Deserialize, Serialize};
+
+/// Determines how deep a sync operation should traverse for a given path list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Sync only the provided path entries.
+    PathOnly,
+    /// Sync the provided path entries and their first-level children.
+    PathAndFirstLayer,
+    /// Sync the provided path entries and every descendant.
+    FullHierarchy,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DriveState {
@@ -109,6 +120,12 @@ pub enum DriveInfoStatus {
     EventPushLost,
     /// Credentials have expired
     CredentialExpired,
+    #[cfg(target_os = "macos")]
+    SystemManaged,
+    #[cfg(target_os = "macos")]
+    Unavailable,
+    #[cfg(target_os = "macos")]
+    NeedsEnablement,
 }
 
 /// Format bytes into a human-readable string (e.g., "1.5 GB")

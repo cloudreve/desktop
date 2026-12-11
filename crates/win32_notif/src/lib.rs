@@ -1,5 +1,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(private_bounds)]
+#![cfg(windows)]
 
 //! Win32 Notification
 //!

@@ -1,0 +1,16 @@
+{
+  "bundle": {
+    "targets": ["app"],
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "infoPlist": "../macos/Host/Info.plist"
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["cloudreve"]
+      }
+    }
+  }
+}

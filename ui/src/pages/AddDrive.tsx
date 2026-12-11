@@ -20,8 +20,11 @@ import {
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { CALLBACK_PATH, CLIENT_ID, SCOPES } from "../utils/constants";
+import { isMacOS } from "../utils/platform";
+import { alpha } from "@mui/material/styles";
+import FileProviderSetup from "../common/FileProviderSetup";
 
-type PageState = "url_input" | "waiting" | "final_setup" | "setting_up" | "success";
+type PageState = "url_input" | "waiting" | "final_setup" | "setting_up" | "provider_setup" | "success";
 
 interface OAuthCallbackData {
   code: string;
@@ -48,7 +51,7 @@ interface AddDriveProps {
 
 function parseDeeplinkUrl(url: string): OAuthCallbackData | null {
   try {
-    // Handle custom protocol: cloudreve://callback/desktop?code=xxx&state=xxx
+    // The web callback redirects to cloudreve://mount?code=...&state=...
     const urlObj = new URL(url);
     const code = urlObj.searchParams.get("code");
     const state = urlObj.searchParams.get("state");
@@ -97,28 +100,30 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
   const [authorizeUrl, setAuthorizeUrl] = useState<string | null>(null);
   const [pageState, setPageState] = useState<PageState>(isReauthorize ? "url_input" : "url_input");
   const [localPath, setLocalPath] = useState("");
+  const [createdDriveId, setCreatedDriveId] = useState<string | null>(null);
   const [folderNotEmpty, setFolderNotEmpty] = useState(false);
   const [driveName, setDriveName] = useState(driveNameQuery ? decodeURIComponent(driveNameQuery) : "");
   const lastFetchedUrl = useRef<string>("");
   const currentIconUrl = useRef<string | undefined>(undefined);
   const pkceSessionRef = useRef<PKCESession | null>(null);
   const hasInitialized = useRef(false);
+  const handleProviderReady = useCallback(() => setPageState("success"), []);
 
   // Listen for deeplink events from OAuth callback
   useEffect(() => {
     let unlisten: () => void;
     listen<string>('deeplink', (event) => {
-      console.log("Received deeplink event:", event.payload);
+      console.log("Received desktop authorization callback");
 
       const callbackData = parseDeeplinkUrl(event.payload);
       if (!callbackData) {
-        console.error("Failed to parse deeplink URL:", event.payload);
+        console.error("Failed to parse desktop authorization callback");
         return;
       }
 
       // Verify state matches current session
       if (!pkceSessionRef.current || callbackData.state !== pkceSessionRef.current.state) {
-        console.error("State mismatch or no active session", pkceSessionRef.current, callbackData);
+        console.error("State mismatch or no active authorization session");
         setError(t("addDrive.errors.stateMismatch"));
         setSnackbarOpen(true);
         return;
@@ -128,7 +133,7 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
       pkceSessionRef.current.callbackData = callbackData;
 
       // Transition to final setup page
-      callbackData.name && setDriveName(callbackData.name);
+      if (callbackData.name) setDriveName(callbackData.name);
       setPageState("final_setup");
     }).then((fn) => {
       unlisten = fn;
@@ -187,6 +192,7 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
     setSnackbarOpen(false);
 
     try {
+      if (isMacOS) await invoke("ensure_sync_service_ready");
       // Validate site version first
       const version = await validateSiteVersion(urlToAuthorize);
       console.log("Site version:", version);
@@ -309,8 +315,6 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
   const handleFinish = async (e: React.FormEvent) => {
     e.preventDefault();
     setPageState("setting_up");
-    // TODO: Call backend to complete drive setup
-
     let tokens: TokenResponse;
     try {
       tokens = await exchangeTokens(
@@ -334,7 +338,7 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
     const cleanSiteUrl = new URL(pkceSessionRef.current!.siteUrl).origin;
 
     try {
-      await invoke('add_drive', {
+      const id = await invoke<string>('add_drive', {
         config: {
           site_url: cleanSiteUrl,
           access_token: tokens.access_token,
@@ -348,8 +352,9 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
           drive_id: isReauthorize ? driveId : undefined,
         }
       });
-      // Success - switch to success state
-      setPageState("success");
+      setCreatedDriveId(id);
+      pkceSessionRef.current = null;
+      setPageState(isMacOS ? "provider_setup" : "success");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setError(t("addDrive.errors.addDriveFailed", { message }));
@@ -359,16 +364,30 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
   }
 
   const handleOpenDriveAndClose = async () => {
-    const pathToOpen = localPath.endsWith('/') || localPath.endsWith('\\') ? localPath : localPath + '/';
-    await openPath(pathToOpen);
-    await getCurrentWindow().close();
+    try {
+      if (isMacOS) {
+        await invoke("open_drive", { driveId: createdDriveId });
+      } else {
+        const pathToOpen = localPath.endsWith('/') || localPath.endsWith('\\') ? localPath : localPath + '/';
+        await openPath(pathToOpen);
+      }
+      await getCurrentWindow().close();
+    } catch (error) {
+      setError(String(error));
+      setSnackbarOpen(true);
+    }
   }
 
   return (
-    <Container maxWidth="sm" sx={{ backgroundColor: isWindows10 ? "#fff" : undefined, minHeight: "100vh" }}>
+    <Container maxWidth="sm" sx={{
+      backgroundColor: (theme) => isMacOS ? alpha(theme.palette.background.default, 0.3) : isWindows10 ? "#fff" : undefined,
+      minHeight: "100vh",
+      pt: isMacOS ? "32px" : 0,
+    }}>
+      {isMacOS && <Box data-tauri-drag-region sx={{ position: "fixed", top: 0, left: 0, right: 0, height: 32, zIndex: 1 }} />}
       <Box
         sx={{
-          minHeight: "100vh",
+          minHeight: isMacOS ? "calc(100vh - 32px)" : "100vh",
           display: "flex",
           flexDirection: "column",
           justifyContent: "center",
@@ -388,7 +407,7 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
             borderRadius: 3,
           }}
         >
-          {pageState !== "setting_up" && pageState !== "success" && <Box
+          {pageState !== "setting_up" && pageState !== "success" && pageState !== "provider_setup" && <Box
             component="img"
             src={logo}
             alt="Cloudreve"
@@ -399,7 +418,9 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
             }}
           />}
 
-          {pageState === "success" ? (
+          {pageState === "provider_setup" && createdDriveId ? (
+            <FileProviderSetup driveId={createdDriveId} onReady={handleProviderReady} />
+          ) : pageState === "success" ? (
             // Success state - all done!
             <>
               <Typography
@@ -479,7 +500,7 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
                 color="text.secondary"
                 textAlign="center"
               >
-                {isReauthorize ? t("addDrive.reauthorizeDescription") : t("addDrive.finalSetupDescription")}
+                {isReauthorize ? t("addDrive.reauthorizeDescription") : t(isMacOS ? "macOS.managedLocation" : "addDrive.finalSetupDescription")}
               </Typography>
 
               <Box
@@ -504,7 +525,7 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
                   required
                 />
 
-                {!isReauthorize && (
+                {!isReauthorize && !isMacOS && (
                   <>
                     <FilledTextField
                       fullWidth
@@ -629,7 +650,6 @@ export default function AddDrive({ mode = "add" }: AddDriveProps) {
               >
                 {t("addDrive.description")}
               </Typography>
-
               <Box
                 component="form"
                 onSubmit={handleSubmit}

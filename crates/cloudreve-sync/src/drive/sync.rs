@@ -179,16 +179,7 @@ fn normalize_event_kind(kind: &EventKind) -> EventKind {
     }
 }
 
-/// Determines how deep a sync operation should traverse for a given path list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncMode {
-    /// Sync only the provided path entries.
-    PathOnly,
-    /// Sync the provided path entries and their first-level children.
-    PathAndFirstLayer,
-    /// Sync the provided path entries and every descendant.
-    FullHierarchy,
-}
+pub use crate::drive::types::SyncMode;
 
 const CONFLICT_PREFIX: &str = "__conflict__";
 

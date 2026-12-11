@@ -132,7 +132,7 @@ impl RequestOptions {
 
 /// Callback type for credential refresh events
 pub type OnCredentialRefreshed =
-    Arc<dyn Fn(Token) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+    Arc<dyn Fn(Token) -> Pin<Box<dyn Future<Output = ApiResult<()>> + Send>> + Send + Sync>;
 
 /// Callback type for credential invalid/expired events (401, 40020, 40089)
 pub type OnCredentialInvalid =
@@ -185,6 +185,7 @@ impl Client {
     ///     Box::pin(async move {
     ///         // Save token to storage
     ///         println!("New access token: {}", token.access_token);
+    ///         Ok(())
     ///     })
     /// }));
     /// ```
@@ -379,7 +380,7 @@ impl Client {
 
         // Invoke callback if set
         if let Some(ref callback) = self.on_credential_refreshed {
-            callback(token.clone()).await;
+            callback(token.clone()).await?;
         }
 
         Ok(token.access_token)

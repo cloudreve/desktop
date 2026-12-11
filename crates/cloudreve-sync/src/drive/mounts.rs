@@ -21,7 +21,6 @@ use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, ne
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -30,38 +29,7 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinHandle;
 use url::Url;
 use windows::Storage::Provider::StorageProviderSyncRootManager;
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct DriveConfig {
-    pub id: String,
-    pub name: String,
-    pub instance_url: String,
-    pub remote_path: String,
-    pub credentials: Credentials,
-    pub sync_path: PathBuf,
-    pub icon_path: Option<String>,
-    /// Path to the raw (non-ICO) favicon image
-    pub raw_icon_path: Option<String>,
-    pub enabled: bool,
-    pub user_id: String,
-
-    // Windows CFAPI
-    pub sync_root_id: Option<SyncRootId>,
-
-    /// List of gitignore-style patterns for files/directories to ignore during sync
-    #[serde(default)]
-    pub ignore_patterns: Vec<String>,
-
-    #[serde(flatten)]
-    pub extra: HashMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct Credentials {
-    pub access_token: Option<String>,
-    pub refresh_token: String,
-    pub refresh_expires: String,
-    pub access_expires: Option<String>,
-}
+pub use super::config::{Credentials, DriveConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MountSyncStatus {
@@ -185,7 +153,9 @@ impl Mount {
                     let command = MountCommand::RefreshCredentials { credentials: token };
                     if let Err(e) = command_tx.send(command) {
                         tracing::error!(target: "drive::mounts", error = %e, "Failed to send RefreshCredentials command");
+                        return Err(cloudreve_api::error::ApiError::Other(e.to_string()));
                     }
+                    Ok(())
                 })
         }));
 

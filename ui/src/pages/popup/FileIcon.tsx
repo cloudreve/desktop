@@ -75,7 +75,7 @@ export default function FileIcon({ path, size = 24 }: FileIconProps) {
 
         if (!mounted) return;
 
-        const dataUrl = rgbaToDataUrl(
+        const dataUrl = "png" in response ? `data:image/png;base64,${response.png}` : rgbaToDataUrl(
           response.data,
           response.width,
           response.height

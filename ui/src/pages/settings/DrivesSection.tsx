@@ -24,6 +24,7 @@ import {
   DeleteOutlineRounded,
   RefreshRounded,
   FilterListRounded,
+  SyncRounded,
 } from "@mui/icons-material";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -33,6 +34,9 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type { DriveInfo } from "./types";
 import {  SecondaryButton, SecondaryErrorButton } from "../../common/StyledComponent";
 import { ask } from '@tauri-apps/plugin-dialog';
+import { isMacOS } from "../../utils/platform";
+import FileProviderSetup from "../../common/FileProviderSetup";
+import { useWindowFocus } from "../../hooks/useWindowFocus";
 
 interface DriveInfoResponse {
   id: string;
@@ -61,6 +65,10 @@ export default function DrivesSection() {
   const [patternsText, setPatternsText] = useState("");
   const [saving, setSaving] = useState(false);
   const [patternsError, setPatternsError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [setupDriveId, setSetupDriveId] = useState<string | null>(null);
+  const [syncingDrive, setSyncingDrive] = useState<string | null>(null);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
   const fetchDrives = useCallback(async () => {
     if (isFetchingRef.current) return;
@@ -74,8 +82,10 @@ export default function DrivesSection() {
           status: drive.status as DriveInfo["status"],
         }))
       );
+      setActionError(null);
     } catch (error) {
       console.error("Failed to fetch drives:", error);
+      setActionError(String(error));
     } finally {
       isFetchingRef.current = false;
       setLoading(false);
@@ -85,9 +95,14 @@ export default function DrivesSection() {
   useEffect(() => {
     fetchDrives();
   }, [fetchDrives]);
+  useWindowFocus(fetchDrives, setActionError, isMacOS);
+  const handleProviderReady = useCallback(() => {
+    setSetupDriveId(null);
+    fetchDrives();
+  }, [fetchDrives]);
 
   const handleDelete = async (driveId: string, driveName: string) => {
-    const confirmed = await ask(t("settings.deleteDriveConfirm", { name: driveName }), {
+    const confirmed = await ask(t(isMacOS ? "macOS.removeDriveConfirm" : "settings.deleteDriveConfirm", { name: driveName }), {
       title: t("settings.deleteDrive"),
       kind: "warning",
     });
@@ -99,6 +114,7 @@ export default function DrivesSection() {
       await fetchDrives();
     } catch (error) {
       console.error("Failed to delete drive:", error);
+      setActionError(String(error));
     }
   };
 
@@ -114,11 +130,34 @@ export default function DrivesSection() {
     }
   };
 
-  const handleOpenFolder = async (path: string) => {
+  const handleSync = async (drive: DriveInfo) => {
+    setSyncingDrive(drive.id);
+    setSyncMessage(null);
+    setActionError(null);
     try {
-      await invoke("show_file_in_explorer", { path });
+      await invoke("sync_provider_drive", { driveId: drive.id });
+      setSyncMessage(t("macOS.syncRequested", { name: drive.name }));
+    } catch (error) {
+      setActionError(String(error));
+    } finally {
+      setSyncingDrive(null);
+    }
+  };
+
+  const handleOpenFolder = async (drive: DriveInfo) => {
+    if (isMacOS && drive.status === "needs_enablement") {
+      setSetupDriveId(drive.id);
+      return;
+    }
+    try {
+      if (isMacOS) {
+        await invoke("open_drive", { driveId: drive.id });
+      } else {
+        await invoke("show_file_in_explorer", { path: drive.sync_path });
+      }
     } catch (error) {
       console.error("Failed to open folder:", error);
+      setActionError(String(error));
     }
   };
 
@@ -183,8 +222,10 @@ export default function DrivesSection() {
       case "active":
         return "#4caf50"; // green
       case "event_push_lost":
+      case "needs_enablement":
         return "#ff9800"; // orange
       case "credential_expired":
+      case "unavailable":
         return "#f44336"; // red
       default:
         return "#9e9e9e"; // grey
@@ -204,6 +245,12 @@ export default function DrivesSection() {
         return t("settings.driveStatus.eventPushLost");
       case "credential_expired":
         return t("settings.driveStatus.credentialExpired");
+      case "system_managed":
+        return t("macOS.systemManaged");
+      case "unavailable":
+        return t("macOS.unavailable");
+      case "needs_enablement":
+        return t("macOS.needsEnablement");
       default:
         return status;
     }
@@ -212,13 +259,17 @@ export default function DrivesSection() {
   if (loading) {
     return (
       <Box>
+        {actionError && <Alert severity="error" onClose={() => setActionError(null)} sx={{ mb: 2 }}>{actionError}</Alert>}
+        {isMacOS && <Alert severity="info" sx={{ mb: 2 }}>{t("macOS.limitations")}</Alert>}
       </Box>
     );
   }
 
   return (
     <Box>
-      {drives.length === 0 ? (
+      {actionError && <Alert severity="error" onClose={() => setActionError(null)} sx={{ mb: 2 }}>{actionError}</Alert>}
+      {syncMessage && <Alert severity="info" onClose={() => setSyncMessage(null)} sx={{ mb: 2 }}>{syncMessage}</Alert>}
+      {drives.length === 0 ? !actionError && (
         <Typography variant="body2" color="text.secondary">
           {t("settings.noDrives")}
         </Typography>
@@ -347,7 +398,7 @@ export default function DrivesSection() {
                           variant="caption"
                           color="text.secondary"
                           underline="hover"
-                          onClick={() => handleOpenFolder(drive.sync_path)}
+                          onClick={() => handleOpenFolder(drive)}
                           sx={{
                             textAlign: "left",
                             overflow: "hidden",
@@ -355,7 +406,7 @@ export default function DrivesSection() {
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {getFolderName(drive.sync_path)}
+                          {isMacOS ? t("macOS.openFinder") : getFolderName(drive.sync_path)}
                         </Link>
                       </Box>
                     </Tooltip>
@@ -399,9 +450,22 @@ export default function DrivesSection() {
                     display: "flex",
                     alignItems: "center",
                     gap: 1,
+                    flexWrap: isMacOS ? "wrap" : "nowrap",
                   }}
                 >
-                  {drive.status === "credential_expired" && (
+                  {isMacOS && drive.status === "system_managed" && (
+                    <SecondaryButton size="small" startIcon={<SyncRounded />}
+                      loading={syncingDrive === drive.id} disabled={syncingDrive !== null}
+                      onClick={() => handleSync(drive)}>
+                      {t("macOS.syncEntireDrive")}
+                    </SecondaryButton>
+                  )}
+                  {isMacOS && drive.status === "needs_enablement" && (
+                    <SecondaryButton size="small" onClick={() => setSetupDriveId(drive.id)}>
+                      {t("macOS.setupTitle")}
+                    </SecondaryButton>
+                  )}
+                  {((isMacOS && drive.status !== "needs_enablement") || drive.status === "credential_expired") && (
                     <SecondaryButton
                       size="small"
                       startIcon={<RefreshRounded />}
@@ -411,13 +475,13 @@ export default function DrivesSection() {
                     </SecondaryButton>
                   )}
 
-                  <SecondaryButton
+                  {!isMacOS && <SecondaryButton
                     size="small"
                     startIcon={<FilterListRounded />}
                     onClick={() => handleEditIgnorePatterns(drive.id)}
                   >
                     {t("settings.ignorePatterns")}
-                  </SecondaryButton>
+                  </SecondaryButton>}
 
                   <Box sx={{ flex: 1 }} />
 
@@ -443,6 +507,21 @@ export default function DrivesSection() {
       >
         {t("popup.newDrive")}
       </SecondaryButton>
+
+      <Dialog
+        open={setupDriveId !== null}
+        onClose={() => setSetupDriveId(null)}
+        maxWidth="xs"
+        fullWidth
+        aria-labelledby="provider-setup-dialog-title"
+      >
+        <DialogContent>
+          {setupDriveId && <FileProviderSetup key={setupDriveId} driveId={setupDriveId} onReady={handleProviderReady} />}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setSetupDriveId(null)}>{t("addDrive.close")}</Button>
+        </DialogActions>
+      </Dialog>
 
       <Dialog
         open={editingDriveId !== null}

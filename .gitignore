@@ -12,6 +12,13 @@ Cargo.lock
 *.swo
 *~
 .DS_Store
+**/xcuserdata/
+**/project.xcworkspace/
+macos/build/
+*.provisionprofile
+*.mobileprovision
+*.p12
+*.p8
 
 # Local configuration
 .cloudreve/

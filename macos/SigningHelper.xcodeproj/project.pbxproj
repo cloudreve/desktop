@@ -1,0 +1,70 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        A00000000000000000000001 = {isa = PBXBuildFile; fileRef = A00000000000000000000011; };
+        A00000000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningHelper/Helper.swift; sourceTree = "<group>"; };
+        A00000000000000000000012 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = SigningHelper.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+        A00000000000000000000021 = {isa = PBXGroup; children = (A00000000000000000000011, A00000000000000000000022); sourceTree = "<group>"; };
+        A00000000000000000000022 = {isa = PBXGroup; children = (A00000000000000000000012); name = Products; sourceTree = "<group>"; };
+        A00000000000000000000031 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000032 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        A00000000000000000000041 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A00000000000000000000061;
+            buildPhases = (A00000000000000000000031, A00000000000000000000032);
+            buildRules = ();
+            dependencies = ();
+            name = SigningHelper;
+            productName = SigningHelper;
+            productReference = A00000000000000000000012;
+            productType = "com.apple.product-type.app-extension";
+        };
+        A00000000000000000000051 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_STYLE = Automatic;
+                CODE_SIGN_IDENTITY = "Apple Development";
+                CODE_SIGN_ENTITLEMENTS = SigningHelper/Helper.entitlements;
+                INFOPLIST_FILE = SigningHelper/Info.plist;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SWIFT_VERSION = 5.0;
+                ENABLE_HARDENED_RUNTIME = YES;
+                APPLICATION_EXTENSION_API_ONLY = YES;
+                SKIP_INSTALL = YES;
+                ENABLE_DEBUG_DYLIB = NO;
+            };
+            name = Debug;
+        };
+        A00000000000000000000052 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                SDKROOT = macosx;
+                MACOSX_DEPLOYMENT_TARGET = 13.0;
+                CLANG_ENABLE_MODULES = YES;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                ONLY_ACTIVE_ARCH = YES;
+            };
+            name = Debug;
+        };
+        A00000000000000000000061 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000051); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+        A00000000000000000000062 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000052); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+        A00000000000000000000071 = {
+            isa = PBXProject;
+            attributes = {LastUpgradeCheck = 1500; TargetAttributes = {A00000000000000000000041 = {CreatedOnToolsVersion = 15.0; ProvisioningStyle = Automatic; }; }; };
+            buildConfigurationList = A00000000000000000000062;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = en;
+            hasScannedForEncodings = 0;
+            knownRegions = (en, Base);
+            mainGroup = A00000000000000000000021;
+            productRefGroup = A00000000000000000000022;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (A00000000000000000000041);
+        };
+    };
+    rootObject = A00000000000000000000071;
+}

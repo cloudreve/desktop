@@ -727,16 +727,24 @@ async fn upload_chunk_with_retry(
         // Capture bytes counter before stream is consumed
         let bytes_sent_counter = progress_stream.bytes_sent_counter();
 
-        match providers::upload_chunk_with_progress(
+        let upload = providers::upload_chunk_with_progress(
             http_client,
             cr_client,
             policy_type,
             chunk,
             progress_stream,
             session.as_ref(),
-        )
-        .await
-        {
+        );
+        let result = if config.interrupt_active_chunks {
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => Err(anyhow::anyhow!("Upload cancelled")),
+                result = upload => result,
+            }
+        } else {
+            upload.await
+        };
+        match result {
             Ok(etag) => {
                 debug!(
                     target: "uploader::chunk",

@@ -29,6 +29,12 @@ export interface TaskRecord {
   error?: string;
   created_at: number;
   updated_at: number;
+  custom_state?: {
+    provider?: boolean;
+    item_id?: string | null;
+    error_code?: string;
+    conflict_id?: string | null;
+  };
 }
 
 export interface TaskWithProgress extends TaskRecord {
@@ -41,8 +47,8 @@ export interface StatusSummary {
   finished_tasks: TaskRecord[];
 }
 
-export interface FileIconResponse {
+export type FileIconResponse = {
   data: string; // Base64 encoded RGBA pixel data
   width: number;
   height: number;
-}
+} | { png: string };

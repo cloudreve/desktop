@@ -661,7 +661,7 @@ impl ExplorerApi for Client {
 /// A subscription handle for file events SSE stream
 pub struct FileEventSubscription {
     response: reqwest::Response,
-    buffer: String,
+    buffer: Vec<u8>,
 }
 
 impl FileEventSubscription {
@@ -669,7 +669,7 @@ impl FileEventSubscription {
     fn new(response: reqwest::Response) -> Self {
         Self {
             response,
-            buffer: String::new(),
+            buffer: Vec::new(),
         }
     }
 
@@ -678,24 +678,23 @@ impl FileEventSubscription {
     pub async fn next_event(&mut self) -> ApiResult<Option<FileEvent>> {
         loop {
             // Try to parse a complete event from the buffer
-            if let Some(event) = self.try_parse_event()? {
-                return Ok(Some(event));
+            match parse_event_frame(&mut self.buffer)? {
+                EventFrame::Event(event) => return Ok(Some(event)),
+                EventFrame::Ignored => continue,
+                EventFrame::Incomplete => {}
             }
 
             // Need more data from the stream
             match self.response.chunk().await {
                 Ok(Some(chunk)) => {
-                    let text = String::from_utf8_lossy(&chunk);
-                    self.buffer.push_str(&text);
+                    self.buffer.extend_from_slice(&chunk);
+                    if self.buffer.len() > 8 * 1024 * 1024 {
+                        return Err(crate::error::ApiError::SseStreamError(
+                            "SSE frame exceeds 8 MiB".into(),
+                        ));
+                    }
                 }
                 Ok(None) => {
-                    // Stream ended
-                    // Try to parse any remaining data
-                    if !self.buffer.is_empty() {
-                        if let Some(event) = self.try_parse_event()? {
-                            return Ok(Some(event));
-                        }
-                    }
                     return Ok(None);
                 }
                 Err(e) => {
@@ -704,75 +703,61 @@ impl FileEventSubscription {
             }
         }
     }
+}
 
-    /// Try to parse a complete SSE event from the buffer
-    fn try_parse_event(&mut self) -> ApiResult<Option<FileEvent>> {
-        // SSE events are separated by double newlines
-        // Format:
-        // event:eventname
-        // data:payload
-        //
-        // (blank line)
+enum EventFrame {
+    Incomplete,
+    Ignored,
+    Event(FileEvent),
+}
 
-        // Find the end of an event (double newline)
-        let event_end = if let Some(pos) = self.buffer.find("\n\n") {
-            pos + 2
-        } else if let Some(pos) = self.buffer.find("\r\n\r\n") {
-            pos + 4
-        } else {
-            return Ok(None);
-        };
-
-        // Extract the event block
-        let event_block = self.buffer[..event_end].to_string();
-        self.buffer = self.buffer[event_end..].to_string();
-
-        // Parse the event
-        let mut event_type: Option<&str> = None;
-        let mut data: Option<&str> = None;
-
-        for line in event_block.lines() {
-            if let Some(rest) = line.strip_prefix("event:") {
-                event_type = Some(rest.trim());
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data = Some(rest.trim());
-            }
+fn parse_event_frame(buffer: &mut Vec<u8>) -> ApiResult<EventFrame> {
+    let event_end = buffer
+        .windows(2)
+        .position(|bytes| bytes == b"\n\n")
+        .map(|pos| pos + 2)
+        .into_iter()
+        .chain(
+            buffer.windows(4).position(|bytes| bytes == b"\r\n\r\n").map(|pos| pos + 4),
+        )
+        .min();
+    let Some(event_end) = event_end else {
+        return Ok(EventFrame::Incomplete);
+    };
+    // Decode only complete frames: a transport chunk can split a UTF-8 character.
+    let event_block = String::from_utf8(buffer.drain(..event_end).collect())
+        .map_err(|error| crate::error::ApiError::SseStreamError(error.to_string()))?;
+    let mut event_type = None;
+    let mut data = Vec::new();
+    for line in event_block.lines() {
+        if let Some(rest) = line.strip_prefix("event:") {
+            event_type = Some(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data.push(rest.strip_prefix(' ').unwrap_or(rest));
         }
-
-        // Match on event type
-        match event_type {
-            Some("resumed") => Ok(Some(FileEvent::Resumed)),
-            Some("subscribed") => Ok(Some(FileEvent::Subscribed)),
-            Some("keep-alive") | Some("keepalive") => Ok(Some(FileEvent::KeepAlive)),
-            Some("reconnect-required") => Ok(Some(FileEvent::ReconnectRequired)),
-            Some("event") => {
-                if let Some(data_str) = data {
-                    // Skip nil data
-                    if data_str == "<nil>" || data_str.is_empty() {
-                        // This shouldn't happen for "event" type, but handle gracefully
-                        return Ok(None);
-                    }
-                    // Try to parse as array first (batch of events)
-                    if let Ok(event_data_list) =
-                        serde_json::from_str::<Vec<FileEventData>>(data_str)
-                    {
-                        if event_data_list.is_empty() {
-                            return Ok(None);
-                        }
-                        return Ok(Some(FileEvent::Event(event_data_list)));
-                    }
-                    // Fall back to parsing as single event for backwards compatibility
-                    let event_data: FileEventData = serde_json::from_str(data_str)?;
-                    Ok(Some(FileEvent::Event(vec![event_data])))
+    }
+    match event_type {
+        Some("resumed") => Ok(EventFrame::Event(FileEvent::Resumed)),
+        Some("subscribed") => Ok(EventFrame::Event(FileEvent::Subscribed)),
+        Some("keep-alive") | Some("keepalive") => Ok(EventFrame::Event(FileEvent::KeepAlive)),
+        Some("reconnect-required") => Ok(EventFrame::Event(FileEvent::ReconnectRequired)),
+        Some("event") => {
+            let data = data.join("\n");
+            let data = data.trim();
+            if data.is_empty() || data == "<nil>" {
+                return Ok(EventFrame::Ignored);
+            }
+            if let Ok(events) = serde_json::from_str::<Vec<FileEventData>>(data) {
+                return if events.is_empty() {
+                    Ok(EventFrame::Ignored)
                 } else {
-                    Ok(None)
-                }
+                    Ok(EventFrame::Event(FileEvent::Event(events)))
+                };
             }
-            _ => {
-                // Unknown event type, skip it
-                Ok(None)
-            }
+            let event: FileEventData = serde_json::from_str(data)?;
+            Ok(EventFrame::Event(FileEvent::Event(vec![event])))
         }
+        _ => Ok(EventFrame::Ignored),
     }
 }
 
@@ -867,5 +852,49 @@ impl FileEventsApi for Client {
                 message: format!("Unexpected response: {}", response_text),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[test]
+    fn ignored_frames_do_not_hide_buffered_changes() {
+        let mut bytes = b": comment\n\nevent:unknown\ndata:{}\n\nevent:subscribed\n\n".to_vec();
+        assert!(matches!(
+            parse_event_frame(&mut bytes).unwrap(), EventFrame::Ignored
+        ));
+        assert!(matches!(
+            parse_event_frame(&mut bytes).unwrap(), EventFrame::Ignored
+        ));
+        assert!(matches!(
+            parse_event_frame(&mut bytes).unwrap(), EventFrame::Event(FileEvent::Subscribed)
+        ));
+        assert!(matches!(
+            parse_event_frame(&mut bytes).unwrap(), EventFrame::Incomplete
+        ));
+    }
+
+    #[test]
+    fn split_utf8_and_multiline_crlf_data_are_preserved() {
+        let text = "event:event\r\ndata:[\r\ndata:{\"type\":\"modify\",\"file_id\":\"a\",\"from\":\"cloudreve://my/文.txt\"}]\r\n\r\n";
+        let split = text.find('文').unwrap() + 1;
+        let mut bytes = text.as_bytes()[..split].to_vec();
+        assert!(matches!(
+            parse_event_frame(&mut bytes).unwrap(), EventFrame::Incomplete
+        ));
+        bytes.extend_from_slice(&text.as_bytes()[split..]);
+        let EventFrame::Event(FileEvent::Event(events)) = parse_event_frame(&mut bytes).unwrap()
+        else {
+            panic!("Missing event")
+        };
+        assert_eq!(events[0].from, "cloudreve://my/文.txt");
+    }
+
+    #[test]
+    fn malformed_events_are_errors_not_empty_change_sets() {
+        assert!(parse_event_frame(&mut b"event:event\ndata:not-json\n\n".to_vec()).is_err());
+        assert!(parse_event_frame(&mut b"event:event\ndata:\xff\n\n".to_vec()).is_err());
     }
 }

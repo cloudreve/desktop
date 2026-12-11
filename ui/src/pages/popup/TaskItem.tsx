@@ -6,12 +6,14 @@ import {
   ListItemIcon,
   ListItemText,
   Typography,
+  Button,
 } from "@mui/material";
 import {
   CheckCircle as CheckCircleIcon,
   Error as ErrorIcon,
   CloudUpload as UploadIcon,
   CloudDownload as DownloadIcon,
+  Sync as SyncIcon,
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
 import TimeAgo from "react-timeago";
@@ -19,13 +21,17 @@ import { useTranslation } from "react-i18next";
 import type { TaskWithProgress, TaskRecord } from "./types";
 import { formatBytes, getFileName, getParentFolderName } from "./utils";
 import FileIcon from "./FileIcon";
+import { isMacOS } from "../../utils/platform";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useState } from "react";
 
 interface TaskItemProps {
   task: TaskWithProgress | TaskRecord;
   isActive?: boolean;
+  conflictIds?: string[];
 }
 
-export default function TaskItem({ task, isActive = false }: TaskItemProps) {
+export default function TaskItem({ task, isActive = false, conflictIds = [] }: TaskItemProps) {
   const { t } = useTranslation();
   const activeTask = task as TaskWithProgress;
   const liveProgress = activeTask.live_progress;
@@ -33,7 +39,8 @@ export default function TaskItem({ task, isActive = false }: TaskItemProps) {
   const isUpload = task.task_type === "upload";
   const fileName = getFileName(task.local_path);
   const parentFolderName = getParentFolderName(task.local_path);
-  const isFailed = task.status === "Failed";
+  const isFailed = task.status === "Failed" || (isMacOS && task.status === "Cancelled");
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const timeAgoFormatter = (
     value: number,
@@ -47,14 +54,27 @@ export default function TaskItem({ task, isActive = false }: TaskItemProps) {
     return t(`timeAgo.${unitKey}${suffix === "ago" ? "Ago" : "FromNow"}`, `${value} ${unitKey} ${suffix}`, { value });
   };
 
-  const handleShowInExplorer = (e: React.MouseEvent) => {
+  const handleShowInExplorer = async (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    invoke("show_file_in_explorer", { path: task.local_path });
+    try {
+      if (isMacOS) {
+        await invoke("reveal_provider_item", { driveId: task.drive_id, itemId: task.custom_state?.item_id });
+      } else {
+        await invoke("show_file_in_explorer", { path: task.local_path });
+      }
+    } catch (error) { setActionError(String(error)); }
+  };
+  const resolveConflict = async () => {
+    try {
+      await invoke("show_conflicts_window");
+      await getCurrentWindow().close();
+    } catch (error) { setActionError(String(error)); }
   };
 
   const getStatusBadge = () => {
     if (isActive) {
+      if (isMacOS && !["upload", "download"].includes(task.task_type)) return <SyncIcon sx={{ fontSize: 14 }} color="primary" />;
       return isUpload ? (
         <UploadIcon sx={{ fontSize: 14 }} color="primary" />
       ) : (
@@ -73,6 +93,8 @@ export default function TaskItem({ task, isActive = false }: TaskItemProps) {
   };
 
   const getSecondaryText = () => {
+    if (isMacOS && task.status === "Completed") return t(`macOS.activity.${task.task_type}`);
+    if (isMacOS && isActive && task.status === "Pending") return t("popup.waiting");
     if (isActive && liveProgress) {
       const processed = formatBytes(liveProgress.processed_bytes ?? 0);
       const total = formatBytes(liveProgress.total_bytes ?? 0);
@@ -131,6 +153,7 @@ export default function TaskItem({ task, isActive = false }: TaskItemProps) {
         }
         secondary={
           <Box>
+            {actionError && <Typography variant="caption" color="error">{actionError}</Typography>}
             {isFailed && task.error ? (
               <Typography variant="caption" color="error" component="span">
                 {task.error}
@@ -145,7 +168,10 @@ export default function TaskItem({ task, isActive = false }: TaskItemProps) {
                 )}
               </Typography>
             )}
-            {!isActive && (
+            {isMacOS && task.custom_state?.conflict_id && conflictIds.includes(task.custom_state.conflict_id) && (
+              <Button size="small" onClick={resolveConflict}>{t("macOS.conflicts.resolve")}</Button>
+            )}
+            {!isActive && (!isMacOS || task.custom_state?.item_id) && (
               <>
                 <Typography variant="caption" color="text.secondary" component="span">
                   {" · "}
@@ -159,13 +185,13 @@ export default function TaskItem({ task, isActive = false }: TaskItemProps) {
                   sx={{
                   }}
                 >
-                  {parentFolderName}
+                  {isMacOS ? t("macOS.openFinder") : parentFolderName}
                 </Link>
               </>
             )}
             {isActive && (
               <LinearProgress
-                variant="determinate"
+                variant={isMacOS && task.total_bytes === 0 ? "indeterminate" : "determinate"}
                 value={progress * 100}
                 sx={{ mt: 0.5, height: 4, borderRadius: 2 }}
               />

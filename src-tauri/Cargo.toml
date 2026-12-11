@@ -1,6 +1,6 @@
 [package]
 name = "cloudreve-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "Cloudreve Desktop Sync Client"
 authors = ["cloudreve"]
 license = ""
@@ -14,6 +14,11 @@ rust-version = "1.77.2"
 name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[test]]
+name = "macos_popup"
+path = "tests/macos_popup.rs"
+harness = false
+
 [build-dependencies]
 tauri-build = { version = "2.5.3", features = [] }
 
@@ -23,7 +28,7 @@ serde = { version = "1.0", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 log = "0.4"
-tauri = { version = "2.9.5", features = ["protocol-asset", "tray-icon"] }
+tauri = { version = "~2.11.5", features = ["protocol-asset", "tray-icon", "macos-private-api"] }
 tauri-plugin-log = "2"
 tokio = { version = "1.35", features = ["full"] }
 tracing = "0.1"
@@ -42,11 +47,14 @@ tauri-plugin-frame = "1.1.6"
 tauri-plugin-http = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-deep-link = "2.0.0"
-tauri-plugin-dialog = "2.6.0"
+tauri-plugin-dialog = "~2.7.1"
 tauri-plugin-prevent-default = "4"
 tauri-plugin-os = "2"
 
-[dependencies.windows]
+[target.'cfg(target_os = "macos")'.dependencies]
+cloudreve-file-provider = { path = "../crates/cloudreve-file-provider" }
+
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.58.0"
 features = ["Foundation", "ApplicationModel"]
 

@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>Cloudreve</string>
+    <key>CFBundleExecutable</key><string>CloudreveFileProvider</string>
+    <key>CFBundleIdentifier</key><string>cloudreve.desktop.fileprovider</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>CloudreveFileProvider</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+    <key>CFBundleShortVersionString</key><string>0.3.0</string>
+    <key>CFBundleVersion</key><string>0.3.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>CloudreveAppGroup</key><string>group.cloudreve.desktop</string>
+    <key>NSExtension</key>
+    <dict>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.fileprovider-nonui</string>
+        <key>NSExtensionPrincipalClass</key><string>CloudreveFileProvider.FileProviderExtension</string>
+        <key>NSExtensionFileProviderDocumentGroup</key><string>group.cloudreve.desktop</string>
+        <key>NSExtensionFileProviderSupportsEnumeration</key><true/>
+        <key>NSExtensionFileProviderAppliesChangesAtomically</key><false/>
+        <key>NSExtensionFileProviderAllowsUserControlledEviction</key><true/>
+        <key>NSExtensionFileProviderActions</key>
+        <array>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key><string>cloudreve.resolve-conflict</string>
+                <key>NSExtensionFileProviderActionName</key><string>Resolve conflict</string>
+                <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count == 1 AND ANY fileproviderItems.userInfo.cloudreveConflict == TRUE</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key><string>cloudreve.sync-now</string>
+                <key>NSExtensionFileProviderActionName</key><string>Sync drive now</string>
+                <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count &gt; 0</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key><string>cloudreve.sync-file</string>
+                <key>NSExtensionFileProviderActionName</key><string>Sync this file</string>
+                <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count == 1 AND NOT (ANY fileproviderItems.typeIdentifier UTI-CONFORMS-TO "public.folder")</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key><string>cloudreve.sync-folder</string>
+                <key>NSExtensionFileProviderActionName</key><string>Sync this folder</string>
+                <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count == 1 AND (ANY fileproviderItems.typeIdentifier UTI-CONFORMS-TO "public.folder") AND NONE fileproviderItems.itemIdentifier == "NSFileProviderRootContainerItemIdentifier"</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key><string>cloudreve.sync-selected</string>
+                <key>NSExtensionFileProviderActionName</key><string>Sync selected items</string>
+                <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count &gt; 1</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key><string>cloudreve.sync-parent</string>
+                <key>NSExtensionFileProviderActionName</key><string>Sync containing folder</string>
+                <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count &gt; 0 AND NOT (ANY fileproviderItems.typeIdentifier UTI-CONFORMS-TO "public.folder")</string>
+            </dict>
+            <dict>
+                <key>NSExtensionFileProviderActionIdentifier</key><string>cloudreve.view-online</string>
+                <key>NSExtensionFileProviderActionName</key><string>View online</string>
+                <key>NSExtensionFileProviderActionActivationRule</key><string>fileproviderItems.@count == 1</string>
+            </dict>
+        </array>
+        <key>NSFileProviderDecorations</key>
+        <array>
+            <dict>
+                <key>Identifier</key><string>cloudreve.conflict</string>
+                <key>BadgeImageType</key><string>cloudreve.desktop.badge.conflict</string>
+                <key>Category</key><string>Badge</string>
+                <key>Label</key><string>Sync conflict</string>
+                <key>LocalizedTitle</key><dict><key>NSStringFormat</key><string>Sync conflict</string></dict>
+            </dict>
+            <dict>
+                <key>Identifier</key><string>cloudreve.no-access</string>
+                <key>BadgeImageType</key><string>cloudreve.desktop.badge.lock</string>
+                <key>Category</key><string>Badge</string>
+                <key>Label</key><string>No access</string>
+                <key>LocalizedTitle</key><dict><key>NSStringFormat</key><string>No access</string></dict>
+            </dict>
+            <dict>
+                <key>Identifier</key><string>cloudreve.shared-folder</string>
+                <key>BadgeImageType</key><string>cloudreve.desktop.badge.people</string>
+                <key>Category</key><string>FolderBadge</string>
+                <key>Label</key><string>Shared</string>
+                <key>LocalizedTitle</key><dict><key>NSStringFormat</key><string>Shared</string></dict>
+            </dict>
+            <dict>
+                <key>Identifier</key><string>cloudreve.shared-file</string>
+                <key>BadgeImageType</key><string>cloudreve.desktop.badge.people</string>
+                <key>Category</key><string>Badge</string>
+                <key>Label</key><string>Shared</string>
+                <key>LocalizedTitle</key><dict><key>NSStringFormat</key><string>Shared</string></dict>
+            </dict>
+            <dict>
+                <key>Identifier</key><string>cloudreve.shared-label</string>
+                <key>Category</key><string>Sharing</string>
+                <key>Label</key><string>Shared</string>
+                <key>LocalizedTitle</key><dict><key>NSStringFormat</key><string>Shared</string></dict>
+            </dict>
+        </array>
+        <key>NSExtensionFileProviderDownloadPipelineDepth</key><integer>1</integer>
+        <key>NSExtensionFileProviderUploadPipelineDepth</key><integer>1</integer>
+    </dict>
+</dict>
+</plist>

@@ -1,8 +1,6 @@
 mod command_handlers;
 pub(crate) mod favicon;
-mod types;
-
-pub use types::*;
+pub use super::types::*;
 
 use crate::drive::commands::ManagerCommand;
 use crate::drive::mounts::{Credentials, DriveConfig, Mount};
