@@ -259,4 +259,29 @@ mod tests {
         assert!(matcher.is_match_relative("build"));
         assert!(!matcher.is_match_relative("src/build"));
     }
+
+    /// A path that matches an ignore rule must be recognised no matter how it
+    /// arrived in the sync root.
+    ///
+    /// Ignored entries used to keep a pending state because the engine only
+    /// stopped syncing them; reporters observed a freshly created file, a file
+    /// moved in from outside, and an existing file renamed to a matching name
+    /// all ending up stuck in Explorer. Every one of those paths has to be
+    /// detected here so the caller can take it out of sync scope.
+    #[test]
+    fn ignored_paths_are_detected_regardless_of_how_they_arrived() {
+        let sync_root = PathBuf::from("C:\\Users\\test\\sync");
+        let patterns = vec!["*.tmp".to_string(), ".venv".to_string()];
+        let matcher = IgnoreMatcher::new(&patterns, sync_root).unwrap();
+
+        // Created inside the sync root.
+        assert!(matcher.is_match("C:\\Users\\test\\sync\\created.tmp"));
+        // Moved in from a directory outside the sync root.
+        assert!(matcher.is_match("C:\\Users\\test\\sync\\moved-in.tmp"));
+        // Renamed to a matching name from a previously synced file.
+        assert!(matcher.is_match("C:\\Users\\test\\sync\\renamed.tmp"));
+        // Nested, and the directory rule itself.
+        assert!(matcher.is_match("C:\\Users\\test\\sync\\sub\\nested.tmp"));
+        assert!(matcher.is_match("C:\\Users\\test\\sync\\.venv"));
+    }
 }
