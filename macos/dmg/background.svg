@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="400" viewBox="0 0 660 400">
+  <defs>
+    <!-- Balanced cool slate-blue canvas so Finder icon labels stay legible in both Light and Dark Mode -->
+    <linearGradient id="bg" x1="0" y1="0" x2="660" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7085A0"/>
+      <stop offset="50%" stop-color="#657A95"/>
+      <stop offset="100%" stop-color="#5A6E88"/>
+    </linearGradient>
+    <linearGradient id="arrow-grad" x1="292" y1="180" x2="368" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="660" height="400" fill="url(#bg)"/>
+
+  <!-- Top wordmark -->
+  <text x="330" y="56" text-anchor="middle"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif"
+        font-size="22" font-weight="600" letter-spacing="0.4" fill="#FFFFFF" fill-opacity="0.95">
+    Cloudreve
+  </text>
+
+  <!-- Subtle left app slot (centered at 180, 180) -->
+  <rect x="104" y="104" width="152" height="152" rx="28"
+        fill="#FFFFFF" fill-opacity="0.09"
+        stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="1.25"/>
+
+  <!-- Subtle right drop-target slot (centered at 480, 180) -->
+  <rect x="404" y="104" width="152" height="152" rx="28"
+        fill="#FFFFFF" fill-opacity="0.06"
+        stroke="#FFFFFF" stroke-opacity="0.42" stroke-width="1.5"
+        stroke-dasharray="7 6"/>
+
+  <!-- Drag arrow (centered at 330, 180 between x=256 and x=404) -->
+  <g stroke="url(#arrow-grad)" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M 294 180 L 364 180" stroke-width="3.5"/>
+    <path d="M 349 165 L 365 180 L 349 195" stroke-width="3.5"/>
+  </g>
+
+  <!-- Bottom instruction (clear of Finder icon labels at y ~255-285) -->
+  <text x="330" y="352" text-anchor="middle"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif"
+        font-size="13.5" font-weight="500" letter-spacing="0.15" fill="#FFFFFF" fill-opacity="0.9">
+    Drag Cloudreve to Applications to install
+  </text>
+</svg>

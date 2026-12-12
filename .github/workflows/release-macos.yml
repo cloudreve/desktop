@@ -1,0 +1,403 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - '[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (build & upload workflow artifact without publishing a GitHub Release)'
+        type: boolean
+        default: true
+      sign:
+        description: 'Code sign, notarize, and staple with Apple Developer secrets (always true for releases)'
+        type: boolean
+        default: true
+      target:
+        description: 'macOS architecture target'
+        type: choice
+        default: universal-apple-darwin
+        options:
+          - universal-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+      release_tag:
+        description: 'Release tag name (required only when dry_run is false)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CLOUDREVE_BUNDLE_ID: org.cloudreve.desktop
+  TAURI_CLI_VERSION: '2.11.5'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate Build & Tests
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: yarn
+          cache-dependency-path: ui/yarn.lock
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install UI dependencies
+        run: yarn --cwd ui install --frozen-lockfile
+
+      - name: Lint and build UI
+        run: |
+          yarn --cwd ui lint
+          yarn --cwd ui build
+
+      - name: Run Rust tests
+        run: cargo test -p cloudreve-api -p cloudreve-sync -p cloudreve-file-provider -p cloudreve-desktop --lib
+
+      - name: Run Clippy
+        run: cargo clippy -p cloudreve-file-provider --all-targets --no-deps -- -D warnings
+
+  release:
+    name: Build, Sign & Release macOS DMG
+    needs: validate
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve release parameters
+        id: params
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_SIGN: ${{ inputs.sign }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          app_version="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            dry_run="false"
+            sign="true"
+            target="universal-apple-darwin"
+            release_tag="$REF_NAME"
+            artifact_version="$REF_NAME"
+          else
+            dry_run="${INPUT_DRY_RUN:-true}"
+            sign="${INPUT_SIGN:-true}"
+            target="${INPUT_TARGET:-universal-apple-darwin}"
+            release_tag="${INPUT_RELEASE_TAG:-}"
+            artifact_version="${release_tag:-$app_version}"
+          fi
+
+          if [ "$dry_run" = "false" ] && [ "$sign" != "true" ]; then
+            echo "::error::Refusing to publish an unsigned macOS release. Enable sign=true or dry_run=true."
+            exit 1
+          fi
+
+          if [ "$dry_run" = "false" ] && [ -z "$release_tag" ]; then
+            echo "::error::Provide release_tag when running a manual release with dry_run=false."
+            exit 1
+          fi
+
+          case "$target" in
+            universal-apple-darwin) arch_label="universal" ;;
+            aarch64-apple-darwin) arch_label="arm64" ;;
+            x86_64-apple-darwin) arch_label="x64" ;;
+            *)
+              echo "::error::Unsupported target: $target"
+              exit 1
+              ;;
+          esac
+
+          dmg_name="Cloudreve-${artifact_version}-${arch_label}.dmg"
+          {
+            echo "dry_run=$dry_run"
+            echo "sign=$sign"
+            echo "target=$target"
+            echo "arch_label=$arch_label"
+            echo "release_tag=$release_tag"
+            echo "artifact_version=$artifact_version"
+            echo "dmg_name=$dmg_name"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Mode: dry_run=$dry_run sign=$sign target=$target artifact=$dmg_name"
+
+      - name: Verify signing secrets
+        if: steps.params.outputs.sign == 'true'
+        env:
+          HAS_CERT: ${{ secrets.APPLE_CERTIFICATE_BASE64 != '' }}
+          HAS_CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          HAS_API_KEY: ${{ secrets.APPLE_API_KEY_BASE64 != '' }}
+          HAS_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID != '' }}
+          HAS_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID != '' }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ "$HAS_CERT" = "true" ] || missing+=(APPLE_CERTIFICATE_BASE64)
+          [ "$HAS_CERT_PASS" = "true" ] || missing+=(APPLE_CERTIFICATE_PASSWORD)
+          [ "$HAS_API_KEY" = "true" ] || missing+=(APPLE_API_KEY_BASE64)
+          [ "$HAS_API_KEY_ID" = "true" ] || missing+=(APPLE_API_KEY_ID)
+          [ "$HAS_API_ISSUER_ID" = "true" ] || missing+=(APPLE_API_ISSUER_ID)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions secrets: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: yarn
+          cache-dependency-path: ui/yarn.lock
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Cache Tauri CLI
+        id: tauri-cli-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: tauri-cli-${{ runner.os }}-${{ runner.arch }}-${{ env.TAURI_CLI_VERSION }}
+
+      - name: Install Tauri CLI
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version "$TAURI_CLI_VERSION" --locked
+
+      - name: Install UI dependencies
+        run: yarn --cwd ui install --frozen-lockfile
+
+      - name: Setup temporary Apple signing keychain
+        if: steps.params.outputs.sign == 'true'
+        id: keychain
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          keychain_path="$RUNNER_TEMP/cloudreve-signing.keychain-db"
+          cert_path="$RUNNER_TEMP/developer-id.p12"
+          api_key_path="$RUNNER_TEMP/AuthKey.p8"
+          keychain_password="$(openssl rand -base64 32)"
+          echo "::add-mask::$keychain_password"
+
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | tr -d '[:space:]' | base64 --decode > "$cert_path"
+
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 3600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+
+          security import "$cert_path" \
+            -k "$keychain_path" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12
+
+          rm -f "$cert_path"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_password" \
+            "$keychain_path" >/dev/null
+
+          # Prepend temporary keychain without dropping existing system search list
+          existing_keychains=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            [ -n "$kc" ] && existing_keychains+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain_path" "${existing_keychains[@]}"
+
+          identity="$(security find-identity -v -p codesigning "$keychain_path" \
+            | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' \
+            | head -n 1)"
+
+          if [ -z "$identity" ]; then
+            echo "::error::No valid 'Developer ID Application' identity found in APPLE_CERTIFICATE_BASE64."
+            exit 1
+          fi
+
+          team_id="$(security find-certificate -c "$identity" -p "$keychain_path" \
+            | openssl x509 -noout -subject -nameopt RFC2253 \
+            | sed -n 's/.*OU=\([^,]*\).*/\1/p')"
+
+          if ! [[ "$team_id" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::Failed to extract valid 10-character Apple Team ID from certificate."
+            exit 1
+          fi
+
+          printf '%s' "$APPLE_API_KEY_BASE64" | tr -d '[:space:]' | base64 --decode > "$api_key_path"
+
+          xcrun notarytool store-credentials "cloudreve-notary" \
+            --key "$api_key_path" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER_ID" \
+            --keychain "$keychain_path" \
+            --validate >/dev/null
+
+          rm -f "$api_key_path"
+
+          {
+            echo "keychain_path=$keychain_path"
+            echo "identity=$identity"
+            echo "team_id=$team_id"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build macOS application bundle
+        env:
+          CLOUDREVE_RUST_TARGET: ${{ steps.params.outputs.target }}
+          CLOUDREVE_TEAM_ID: ${{ steps.keychain.outputs.team_id }}
+          CLOUDREVE_SIGNING_IDENTITY: ${{ steps.keychain.outputs.identity }}
+          SIGN_ENABLED: ${{ steps.params.outputs.sign }}
+        run: |
+          set -euo pipefail
+          if [ "$SIGN_ENABLED" = "true" ]; then
+            export CLOUDREVE_APP_GROUP="${CLOUDREVE_TEAM_ID}.${CLOUDREVE_BUNDLE_ID}"
+            bash macos/build.sh
+          else
+            bash macos/build.sh --unsigned
+          fi
+
+      - name: Package drag-to-Applications DMG
+        env:
+          TARGET: ${{ steps.params.outputs.target }}
+          DMG_NAME: ${{ steps.params.outputs.dmg_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          bash macos/package-dmg.sh \
+            "target/$TARGET/release/bundle/macos/Cloudreve.app" \
+            "dist/$DMG_NAME"
+
+      - name: Sign, notarize, staple, and verify DMG
+        if: steps.params.outputs.sign == 'true'
+        env:
+          IDENTITY: ${{ steps.keychain.outputs.identity }}
+          KEYCHAIN_PATH: ${{ steps.keychain.outputs.keychain_path }}
+          DMG_PATH: dist/${{ steps.params.outputs.dmg_name }}
+        run: |
+          set -euo pipefail
+          codesign --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
+
+          notary_json="$(mktemp)"
+          trap 'rm -f "$notary_json"' EXIT
+
+          set +e
+          xcrun notarytool submit "$DMG_PATH" \
+            --keychain-profile "cloudreve-notary" \
+            --keychain "$KEYCHAIN_PATH" \
+            --wait \
+            --timeout 30m \
+            --output-format json > "$notary_json"
+          submit_status=$?
+          set -e
+
+          status="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "$notary_json" 2>/dev/null || true)"
+          submission_id="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("id",""))' "$notary_json" 2>/dev/null || true)"
+          echo "Notarization status: ${status:-unknown} (id: ${submission_id:-none})"
+
+          if [ "$submit_status" -ne 0 ] || [ "$status" != "Accepted" ]; then
+            cat "$notary_json"
+            if [ -n "$submission_id" ]; then
+              xcrun notarytool log "$submission_id" \
+                --keychain-profile "cloudreve-notary" \
+                --keychain "$KEYCHAIN_PATH" || true
+            fi
+            echo "::error::Apple notarization failed (status: ${status:-unknown})."
+            exit 1
+          fi
+
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+          spctl -a -vvv -t open --context context:primary-signature "$DMG_PATH"
+
+      - name: Generate SHA-256 checksum
+        env:
+          DMG_NAME: ${{ steps.params.outputs.dmg_name }}
+        run: |
+          set -euo pipefail
+          (cd dist && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
+          cat "dist/${DMG_NAME}.sha256"
+
+      - name: Upload dry-run workflow artifact
+        if: steps.params.outputs.dry_run == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-dmg-${{ steps.params.outputs.arch_label }}-${{ steps.params.outputs.artifact_version }}
+          path: |
+            dist/${{ steps.params.outputs.dmg_name }}
+            dist/${{ steps.params.outputs.dmg_name }}.sha256
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: steps.params.outputs.dry_run == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.params.outputs.release_tag }}
+          DMG_PATH: dist/${{ steps.params.outputs.dmg_name }}
+          SHA_PATH: dist/${{ steps.params.outputs.dmg_name }}.sha256
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$DMG_PATH" "$SHA_PATH" --clobber
+          else
+            extra_flags=()
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "$DMG_PATH" "$SHA_PATH" \
+              --title "$RELEASE_TAG" \
+              --generate-notes \
+              "${extra_flags[@]}"
+          fi
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        env:
+          KEYCHAIN_PATH: ${{ steps.keychain.outputs.keychain_path }}
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8"
+          if [ -n "$KEYCHAIN_PATH" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || rm -f "$KEYCHAIN_PATH"
+          fi
