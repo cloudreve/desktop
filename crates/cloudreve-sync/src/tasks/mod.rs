@@ -7,5 +7,5 @@ mod types;
 mod upload;
 
 #[cfg(windows)]
-pub use queue::{TaskQueue, TaskQueueConfig};
+pub use queue::{TaskAlreadyQueued, TaskQueue, TaskQueueConfig};
 pub use types::{TaskKind, TaskPayload, TaskProgress};

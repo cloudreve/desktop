@@ -148,6 +148,15 @@ impl<'a> UploadTask<'a> {
             warn!(target: "tasks::upload", task_id = %self.task.task_id, local_path = %self.task.payload.local_path_display(), error = ?e, "Failed to clear sync error state");
         }
 
+        // A directory moved into the sync root is expanded into one upload task
+        // per descendant. Those tasks run concurrently and can reach the server
+        // before the task of the directory containing them has created the
+        // corresponding remote folder, so make sure the ancestor folders exist
+        // before this entry is written.
+        if let Err(e) = self.ensure_remote_ancestors().await {
+            self.handle_error(Err(e)).await?;
+        }
+
         // Handle empty files and directories separately
         let upload_res = match (
             is_directory,
@@ -161,6 +170,96 @@ impl<'a> UploadTask<'a> {
         };
 
         self.handle_error(upload_res).await
+    }
+
+    /// Create any remote ancestor folder of the task path that is not known to
+    /// exist yet.
+    ///
+    /// The inventory records a folder only once its placeholder has been
+    /// committed, so a missing entry means the remote folder may not exist yet.
+    /// Creating it is idempotent: folder creation tolerates an existing entry,
+    /// so a concurrent task creating the same folder is harmless.
+    async fn ensure_remote_ancestors(&mut self) -> Result<()> {
+        let local_path = self.task.payload.local_path.clone();
+        let Some(parent) = local_path.parent() else {
+            return Ok(());
+        };
+        if parent == self.sync_path.as_path() || !parent.starts_with(&self.sync_path) {
+            return Ok(());
+        }
+
+        // Fast path: the direct parent is already known, so its remote folder
+        // exists and every ancestor above it does too.
+        let parent_str = parent.to_string_lossy().to_string();
+        match self.inventory.query_by_path(&parent_str) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    target: "tasks::upload",
+                    task_id = %self.task.task_id,
+                    parent = %parent_str,
+                    error = %e,
+                    "Failed to look up parent in inventory, ensuring remote ancestors"
+                );
+            }
+        }
+
+        // Collect ancestors and create them top-down so each one has a parent.
+        let mut ancestors: Vec<PathBuf> = Vec::new();
+        let mut cursor = Some(parent);
+        while let Some(dir) = cursor {
+            if dir == self.sync_path.as_path() || !dir.starts_with(&self.sync_path) {
+                break;
+            }
+            ancestors.push(dir.to_path_buf());
+            cursor = dir.parent();
+        }
+        ancestors.reverse();
+
+        for ancestor in ancestors {
+            let uri = local_path_to_cr_uri(
+                ancestor.clone(),
+                self.sync_path.clone(),
+                self.remote_base.clone(),
+            )
+            .context("failed to convert parent path to cloudreve uri")?
+            .to_string();
+
+            let res = self
+                .cr_client
+                .create_file(&CreateFileService {
+                    uri: uri.clone(),
+                    file_type: file_type::FOLDER.to_string(),
+                    err_on_conflict: Some(false),
+                    metadata: None,
+                })
+                .await;
+
+            match res {
+                Ok(_) => info!(
+                    target: "tasks::upload",
+                    task_id = %self.task.task_id,
+                    local_path = %ancestor.display(),
+                    uri = %uri,
+                    "Created missing remote ancestor folder"
+                ),
+                Err(e) => {
+                    // A folder that appeared meanwhile is not an error; anything
+                    // else is reported and left to the upload itself to fail.
+                    warn!(
+                        target: "tasks::upload",
+                        task_id = %self.task.task_id,
+                        local_path = %ancestor.display(),
+                        uri = %uri,
+                        error = %e,
+                        "Failed to create remote ancestor folder"
+                    );
+                }
+            }
+        }
+
+        Ok(())
     }
 
     async fn handle_error(&mut self, r: Result<()>) -> Result<()> {
@@ -403,6 +502,25 @@ impl<'a> UploadTask<'a> {
         }
     }
 
+    /// Whether the uploaded entry is a directory with no local entries.
+    ///
+    /// Returns `false` for files, and for directories that cannot be listed:
+    /// assuming "has no children" is the state that made a populated folder
+    /// look empty, so an unknown directory is never recorded as childless.
+    fn local_directory_is_empty(&self) -> bool {
+        let Some(local_file) = self.local_file.as_ref() else {
+            return false;
+        };
+        if !local_file.local_file_info.is_directory {
+            return false;
+        }
+
+        match std::fs::read_dir(&self.task.payload.local_path) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(_) => false,
+        }
+    }
+
     fn file_uploaded(&mut self, file: &FileResponse) -> Result<()> {
         info!(
             target: "tasks::upload",
@@ -411,11 +529,17 @@ impl<'a> UploadTask<'a> {
             "File uploaded"
         );
 
+        // Only a directory that is known to be empty locally may be recorded as
+        // having no children. Marking a populated directory that way hides its
+        // contents from on-demand population and from later sync passes.
+        let mark_no_children =
+            file.file_type == file_type::FOLDER && self.local_directory_is_empty();
+
         self.local_file = Some(
             self.local_file
                 .take()
                 .unwrap()
-                .with_mark_no_children(file.file_type == file_type::FOLDER)
+                .with_mark_no_children(mark_no_children)
                 .with_remote_file(file),
         );
 
