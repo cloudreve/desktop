@@ -62,19 +62,6 @@ jobs:
         with:
           components: clippy
 
-      - name: Align Tauri 2.11 Cargo.lock
-        run: |
-          set -euo pipefail
-          cargo generate-lockfile
-          cargo update -p tauri-runtime-wry --precise 2.11.4
-          cargo update -p tauri-runtime --precise 2.11.3
-          cargo update -p tauri-build --precise 2.6.3
-          cargo update -p tauri-macros --precise 2.6.3
-          cargo update -p tauri-codegen --precise 2.6.3
-          cargo update -p tauri-plugin --precise 2.6.3
-          cargo update -p tauri-utils --precise 2.9.3
-          cargo update -p tauri-plugin-http --precise 2.5.9
-
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -197,19 +184,6 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: Align Tauri 2.11 Cargo.lock
-        run: |
-          set -euo pipefail
-          cargo generate-lockfile
-          cargo update -p tauri-runtime-wry --precise 2.11.4
-          cargo update -p tauri-runtime --precise 2.11.3
-          cargo update -p tauri-build --precise 2.6.3
-          cargo update -p tauri-macros --precise 2.6.3
-          cargo update -p tauri-codegen --precise 2.6.3
-          cargo update -p tauri-plugin --precise 2.6.3
-          cargo update -p tauri-utils --precise 2.9.3
-          cargo update -p tauri-plugin-http --precise 2.5.9
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
