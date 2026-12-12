@@ -113,6 +113,11 @@ pub enum MountCommand {
     ProcessFsEvents {
         events: GroupedFsEvents,
     },
+    /// A file handle under the sync root was closed. The file may have been
+    /// written while it was open, so it is re-evaluated for upload.
+    FileClosed {
+        path: PathBuf,
+    },
     Sync {
         local_paths: Vec<PathBuf>,
         mode: SyncMode,
@@ -921,6 +926,58 @@ impl Mount {
                 }
                 continue;
             }
+        }
+
+        Ok(())
+    }
+
+    /// Re-evaluate a file whose handle was just closed.
+    ///
+    /// Closing a handle is the moment a deferred upload becomes possible, so
+    /// this repeats the decision the modify path makes: only a file that is not
+    /// a directory and no longer matches the remote copy is queued.
+    pub(crate) async fn process_file_closed(&self, path: PathBuf) -> Result<()> {
+        let matcher = self.ignore_matcher.read().await;
+        let ignored = matcher.is_match(&path);
+        drop(matcher);
+        if ignored {
+            return Ok(());
+        }
+
+        let info = match LocalFileInfo::from_path(&path) {
+            Ok(info) => info,
+            Err(e) => {
+                tracing::debug!(
+                    target: "drive::commands",
+                    path = %path.display(),
+                    error = %e,
+                    "Failed to read file info for a closed file"
+                );
+                return Ok(());
+            }
+        };
+
+        if !info.exists || info.is_directory() || info.in_sync() {
+            return Ok(());
+        }
+
+        tracing::debug!(
+            target: "drive::commands",
+            path = %path.display(),
+            "File closed and diverged from the remote copy, queueing upload"
+        );
+
+        if let Err(e) = self
+            .task_queue
+            .enqueue(TaskPayload::upload(path.clone()))
+            .await
+        {
+            tracing::debug!(
+                target: "drive::commands",
+                path = %path.display(),
+                error = ?e,
+                "Closed file is already queued for upload"
+            );
         }
 
         Ok(())

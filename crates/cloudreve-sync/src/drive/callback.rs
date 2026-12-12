@@ -6,6 +6,7 @@ use crate::{
         filter::{Request, SyncFilter, info, ticket},
         placeholder_file::PlaceholderFile,
     },
+
     drive::{
         commands::MountCommand,
         sync::{cloud_file_to_metadata_entry, cloud_file_to_placeholder, is_symbolic_link},
@@ -164,7 +165,24 @@ impl SyncFilter for CallbackHandler {
     }
 
     fn closed(&self, request: Request, info: info::Closed) {
-        tracing::debug!(target: "drive::mounts", id = %self.id, path = %request.path().display(), deleted = %info.deleted(), "Closed");
+        let path = request.path();
+        tracing::debug!(target: "drive::mounts", id = %self.id, path = %path.display(), deleted = %info.deleted(), "Closed");
+
+        // The handle was released, so a file whose content changed while it was
+        // open can be uploaded now. This is the wake-up signal that turns a
+        // deferral into an upload; without it a file an application kept open
+        // until saving would only be picked up by the next full sync.
+        if info.deleted() {
+            return;
+        }
+        if let Err(error) = self.command_tx.send(MountCommand::FileClosed { path }) {
+            tracing::warn!(
+                target: "drive::mounts",
+                id = %self.id,
+                error = %error,
+                "Failed to send FileClosed command"
+            );
+        }
     }
 
     fn cancel_fetch_data(&self, _request: Request, _info: info::CancelFetchData) {

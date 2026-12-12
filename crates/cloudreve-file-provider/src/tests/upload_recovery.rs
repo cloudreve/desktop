@@ -73,11 +73,14 @@ async fn cleanup_recovery_is_opt_in_and_preserves_the_windows_uploaders_default_
         server.reply("/api/v4/file/upload", credential("session"));
         server.error("/api/v4/file/upload/session/0", 403);
         server.error("/api/v4/file/upload", 500);
+        let snapshot = cloudreve_sync::cfapi::snapshot::FileSnapshot::open(&path)
+            .await
+            .expect("snapshot of the local file");
         let error = uploader.upload(UploadParams {
-            local_path: path, remote_uri: "cloudreve://my/new.txt".into(), file_size: 4, mime_type: None,
+            local_path: path, remote_uri: "cloudreve://my/new.txt".into(), mime_type: None,
             last_modified: None, overwrite: false, previous_version: String::new(),
             task_id: "task".into(), drive_id: "drive".into(),
-        }, Arc::new(OperationControl::default())).await.unwrap_err();
+        }, &snapshot, Arc::new(OperationControl::default())).await.unwrap_err();
         assert_eq!(inventory.get_upload_session("task").unwrap().is_some(), recovery);
         assert_eq!(error.to_string().contains("retained for recovery"), recovery);
     }

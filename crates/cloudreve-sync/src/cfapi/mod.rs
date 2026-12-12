@@ -13,6 +13,9 @@ pub mod placeholder;
 pub mod placeholder_file;
 /// Contains the sync root structs.
 pub mod root;
+/// Contains the quiescent file snapshot used to upload files that other
+/// applications may be writing.
+pub mod snapshot;
 pub mod usn;
 pub mod utility;
 
