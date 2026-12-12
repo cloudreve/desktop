@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Dry run (build & upload workflow artifact without publishing a GitHub Release)'
+        description: 'Dry run (validate, build, sign, and verify without uploading artifacts or publishing a GitHub Release)'
         type: boolean
         default: true
       sign:
@@ -359,16 +359,6 @@ jobs:
           set -euo pipefail
           (cd dist && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
           cat "dist/${DMG_NAME}.sha256"
-
-      - name: Upload dry-run workflow artifact
-        if: steps.params.outputs.dry_run == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: macos-dmg-${{ steps.params.outputs.arch_label }}-${{ steps.params.outputs.artifact_version }}
-          path: |
-            dist/${{ steps.params.outputs.dmg_name }}
-            dist/${{ steps.params.outputs.dmg_name }}.sha256
-          retention-days: 7
 
       - name: Publish GitHub Release
         if: steps.params.outputs.dry_run == 'false'
