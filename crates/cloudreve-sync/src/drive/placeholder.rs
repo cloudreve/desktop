@@ -28,7 +28,7 @@ use windows::{
             PropertiesSystem::{
                 GPS_EXTRINSICPROPERTIESONLY, GPS_READWRITE, IPropertyStore,
             },
-            SHCNE_CREATE, SHCNE_DELETE, SHCNE_MKDIR,
+            SHCNE_ATTRIBUTES, SHCNE_CREATE, SHCNE_DELETE, SHCNE_MKDIR,
             SHCreateItemFromParsingName,
         },
     },
@@ -111,6 +111,104 @@ impl CrPlaceholder {
         // Notify shell change
         notify_shell_change(&self.local_path, SHCNE_DELETE)
             .context("failed to notify shell change")?;
+
+        Ok(())
+    }
+
+    /// Excludes a local entry from syncing through the Cloud Files API.
+    ///
+    /// A path matched by an ignore rule is never uploaded, so the engine can
+    /// never reach either place that marks a placeholder in sync (placeholder
+    /// creation and the post-upload commit). The platform keeps treating the
+    /// entry as work in progress and Explorer reports it as "synchronisation
+    /// suspended" for as long as it exists.
+    ///
+    /// The platform's own out-of-scope signal is the excluded pin state: a
+    /// placeholder in that state is never synced by the provider. Reverting the
+    /// placeholder would not help, because the platform assumes any
+    /// non-placeholder file under a sync root is a pending upload - the symptom
+    /// would simply move to a different state.
+    ///
+    /// A plain file cannot take a pin state at all (CfSetPinState only accepts
+    /// placeholders), so it gets the two pin attributes that express the same
+    /// intent.
+    ///
+    /// The inventory row is dropped so the shell property source stops
+    /// answering for an entry that will never have metadata.
+    ///
+    /// Nothing is deleted: the local content stays on disk untouched.
+    pub fn exclude_from_sync(&self, inventory: Arc<InventoryDb>) -> Result<()> {
+        if !self.local_file_info.exists {
+            return Ok(());
+        }
+
+        if self.local_file_info.is_placeholder() {
+            let mut placeholder = OpenOptions::new()
+                .write_access()
+                .open(&self.local_path)
+                .context("failed to open placeholder for exclusion")?;
+            placeholder
+                .mark_pin(crate::cfapi::placeholder::PinState::Excluded, Default::default())
+                .context("failed to set excluded pin state")?;
+
+            tracing::debug!(
+                target: "drive::placeholder",
+                local_path = %self.local_path.display(),
+                "Excluded ignored placeholder from syncing"
+            );
+        } else {
+            self.set_excluded_attributes()?;
+            tracing::debug!(
+                target: "drive::placeholder",
+                local_path = %self.local_path.display(),
+                "Excluded ignored regular file from syncing"
+            );
+        }
+
+        if let Some(path_str) = self.local_path.to_str() {
+            if let Err(err) = inventory.batch_delete_by_path(vec![path_str]) {
+                tracing::warn!(
+                    target: "drive::placeholder",
+                    local_path = %self.local_path.display(),
+                    error = ?err,
+                    "Failed to remove inventory entry for excluded path"
+                );
+            }
+        }
+
+        _ = notify_shell_change(&self.local_path, SHCNE_ATTRIBUTES);
+
+        Ok(())
+    }
+
+    /// Marks a non-placeholder entry as excluded from syncing.
+    ///
+    /// Every file under a registered sync root that is not a placeholder is
+    /// treated by the platform as a pending upload. An ignored path is one the
+    /// provider will never upload, so the two pin attributes are set together
+    /// to take it out of sync consideration.
+    fn set_excluded_attributes(&self) -> Result<()> {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_UNPINNED, FILE_FLAGS_AND_ATTRIBUTES,
+            GetFileAttributesW, SetFileAttributesW,
+        };
+
+        let u16_path = U16CString::from_os_str(&self.local_path)
+            .context("failed to build UTF-16 path for attribute update")?;
+        let current = unsafe { GetFileAttributesW(PCWSTR(u16_path.as_ptr())) };
+        if current == u32::MAX {
+            anyhow::bail!("failed to read attributes of {}", self.local_path.display());
+        }
+
+        let excluded = FILE_FLAGS_AND_ATTRIBUTES(
+            current | FILE_ATTRIBUTE_PINNED.0 | FILE_ATTRIBUTE_UNPINNED.0,
+        );
+        if unsafe { SetFileAttributesW(PCWSTR(u16_path.as_ptr()), excluded) }.is_err() {
+            anyhow::bail!(
+                "failed to set excluded attributes on {}",
+                self.local_path.display()
+            );
+        }
 
         Ok(())
     }

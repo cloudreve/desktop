@@ -423,14 +423,64 @@ impl Mount {
         Ok(thumb_response.bytes().await?)
     }
 
-    pub async fn rename_completed(&self, source: PathBuf, destination: PathBuf) -> Result<()> {
-        // If source or destination is ignored, do nothing
-        let matcher = self.ignore_matcher.read().await;
-        if matcher.is_match(&source) || matcher.is_match(&destination) {
-            tracing::debug!(target: "drive::commands", source = %source.display(), destination = %destination.display(), "Ignoring rename operation");
-            return Ok(());
+    /// Takes every listed ignored path out of sync scope.
+    ///
+    /// Ignore rules stop the engine from uploading a path, which also removes
+    /// every chance the entry had of being marked in sync. A placeholder left
+    /// in that position is work the platform believes is still pending, and
+    /// Explorer renders it as "synchronisation suspended" for as long as it
+    /// exists. The excluded pin state is the platform's own way of saying an
+    /// item is out of scope, so the entry stops being reported as pending.
+    ///
+    /// This is best effort and never fails the caller: the batch is dropped
+    /// anyway, and a path that cannot be opened is retried the next time it is
+    /// touched.
+    async fn exclude_ignored_paths(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
         }
-        drop(matcher);
+
+        let (sync_root, drive_id) = {
+            let config = self.config.read().await;
+            (
+                config.sync_path.clone(),
+                Uuid::parse_str(&config.id).unwrap_or_else(|_| Uuid::nil()),
+            )
+        };
+
+        let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for path in paths {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let placeholder = CrPlaceholder::new(path.clone(), sync_root.clone(), drive_id);
+            if let Err(err) = placeholder.exclude_from_sync(self.inventory.clone()) {
+                tracing::debug!(
+                    target: "drive::commands",
+                    path = %path.display(),
+                    error = ?err,
+                    "Failed to exclude ignored path from syncing"
+                );
+            }
+        }
+    }
+
+    pub async fn rename_completed(&self, source: PathBuf, destination: PathBuf) -> Result<()> {
+        // If either end of the move is ignored, the engine stops tracking it.
+        // Only dropping the move would leave the path pointing at a placeholder
+        // whose state is never refreshed again, so exclude both ends.
+        {
+            let matcher = self.ignore_matcher.read().await;
+            let source_ignored = matcher.is_match(&source);
+            let destination_ignored = matcher.is_match(&destination);
+            drop(matcher);
+
+            if source_ignored || destination_ignored {
+                tracing::debug!(target: "drive::commands", source = %source.display(), destination = %destination.display(), "Ignoring rename operation");
+                self.exclude_ignored_paths(vec![source, destination]).await;
+                return Ok(());
+            }
+        }
 
         // Commit rename in inventory
         self.inventory
@@ -589,24 +639,29 @@ impl Mount {
             // Filter out events that were pre-registered by rename operations
             let filtered_events = self.event_blocker.filter_events(events, &event_kind);
 
-            // Filter out events that are ignored
-            let matcher = self.ignore_matcher.read().await;
-            let filtered_events: Vec<Event> = filtered_events
-                .into_iter()
-                .filter(|event| {
-                    let dominated_path = &event.paths[0];
-                    let is_ignored = matcher.is_match(dominated_path);
-                    if is_ignored {
-                        tracing::trace!(
-                            target: "drive::commands",
-                            path = %dominated_path.display(),
-                            "Ignoring event for path matching ignore pattern"
-                        );
-                    }
-                    !is_ignored
-                })
-                .collect();
-            drop(matcher);
+            // Filter out events that are ignored. An ignored path must also be
+            // taken out of sync scope: the engine never syncs it again, so a
+            // leftover placeholder would keep a pending state forever and
+            // Explorer would show it as "synchronisation suspended".
+            let mut ignored_paths: Vec<PathBuf> = Vec::new();
+            let filtered_events: Vec<Event> = {
+                let matcher = self.ignore_matcher.read().await;
+                let (ignored, kept): (Vec<Event>, Vec<Event>) = filtered_events
+                    .into_iter()
+                    .partition(|event| event.paths.first().is_some_and(|p| matcher.is_match(p)));
+                for event in &ignored {
+                    let path = &event.paths[0];
+                    tracing::debug!(
+                        target: "drive::commands",
+                        path = %path.display(),
+                        "Ignoring event for path matching ignore pattern"
+                    );
+                    ignored_paths.push(path.clone());
+                }
+                drop(matcher);
+                kept
+            };
+            self.exclude_ignored_paths(ignored_paths).await;
 
             if filtered_events.is_empty() {
                 continue;
