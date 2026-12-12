@@ -17,6 +17,7 @@ use cloudreve_sync::{
     Credentials, DriveConfig,
     drive::web::view_online_url,
     drive::types::SyncMode,
+    cfapi::snapshot::FileSnapshot,
     inventory::InventoryDb,
     uploader::{UploadParams, Uploader, UploaderConfig},
 };
@@ -1152,6 +1153,13 @@ impl Session {
                 inventory.delete_upload_session(&session.id)?;
             }
         }
+        // The File Provider hands over a temporary path it owns, so the file is
+        // not shared with another application; the snapshot still has to be
+        // taken through the same guard as any other upload so that the bytes
+        // sent belong to exactly one version of the file.
+        let snapshot = FileSnapshot::open(contents).await.map_err(|error| {
+            ProviderError::new("unreadable", format!("Cannot open {contents:?}: {error}"))
+        })?;
         let result = Uploader::new(self.client.clone(), inventory, UploaderConfig {
             interrupt_active_chunks: true, ..Default::default()
         })
@@ -1163,7 +1171,6 @@ impl Session {
                 UploadParams {
                     local_path: contents.into(),
                     remote_uri: uri.into(),
-                    file_size: metadata.len(),
                     mime_type: None,
                     last_modified: None,
                     overwrite: previous.is_some(),
@@ -1171,6 +1178,7 @@ impl Session {
                     task_id: uuid::Uuid::new_v4().to_string(),
                     drive_id: self.config.id.clone(),
                 },
+                &snapshot,
                 self.control.clone(),
             )
             .await;

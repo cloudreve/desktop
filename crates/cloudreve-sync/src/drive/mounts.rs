@@ -571,6 +571,15 @@ impl Mount {
                         let _ = response.send(result);
                     });
                 }
+                MountCommand::FileClosed { path } => {
+                    let s_clone = s.clone();
+                    let mount_id_clone = mount_id.clone();
+                    spawn(async move {
+                        if let Err(e) = s_clone.process_file_closed(path).await {
+                            tracing::debug!(target: "drive::mounts", id = %mount_id_clone, error = %e, "Failed to process closed file");
+                        }
+                    });
+                }
                 MountCommand::ProcessFsEvents { events } => {
                     let s_clone = s.clone();
                     //let mount_id_clone = mount_id.clone();

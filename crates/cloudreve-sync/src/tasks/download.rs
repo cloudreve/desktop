@@ -23,11 +23,11 @@ use dashmap::DashMap;
 use futures::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use uuid::Uuid;
 
 use crate::{
-    cfapi::placeholder::LocalFileInfo,
+    cfapi::{placeholder::LocalFileInfo, snapshot::FileSnapshot},
     drive::{placeholder::CrPlaceholder, utils::local_path_to_cr_uri},
     inventory::{FileMetadata, InventoryDb},
     tasks::queue::QueuedTask,
@@ -254,6 +254,34 @@ impl<'a> DownloadTask<'a> {
                 "File is not fully hydrated, skipping download - file must be hydrated first"
             );
             return Ok(());
+        }
+
+        // A file that no longer matches the remote copy was edited locally
+        // after this download was queued. Overwriting it would discard that
+        // edit, so leave the entry alone: the upload path owns the conflict.
+        if !local_file_info.in_sync() {
+            info!(
+                target: "tasks::download",
+                task_id = %self.task.task_id,
+                local_path = %self.task.payload.local_path_display(),
+                "File changed locally after the download was queued, skipping download"
+            );
+            return Ok(());
+        }
+
+        // Another application may still hold the file. Writing it now would
+        // either fail mid-way or clobber an open document, so defer instead.
+        if let Err(error) = FileSnapshot::open(&self.task.payload.local_path).await {
+            if error.is_in_use() {
+                info!(
+                    target: "tasks::download",
+                    task_id = %self.task.task_id,
+                    local_path = %self.task.payload.local_path_display(),
+                    "File is open in another application, deferring download"
+                );
+                return Ok(());
+            }
+            return Err(error).context("failed to inspect the file before downloading");
         }
 
         self.local_file_info = Some(local_file_info);
@@ -504,15 +532,14 @@ impl<'a> DownloadTask<'a> {
             };
 
             if let Err(e) = result {
-                // If ReplaceFileW fails, fall back to copy + delete
-                warn!(
-                    target: "tasks::download",
-                    task_id = %self.task.task_id,
-                    error = ?e,
-                    "ReplaceFileW failed, falling back to copy"
-                );
-                std::fs::copy(temp_path, local_path)
-                    .context("failed to copy temp file to local path")?;
+                // No copy fallback here. ReplaceFileW fails when another
+                // application holds the file, and writing into a file that
+                // someone else has open would overwrite their edit silently.
+                // Report the failure so the next sync pass retries instead.
+                return Err(anyhow::anyhow!(
+                    "failed to replace {}: {e}",
+                    local_path.display()
+                ));
             }
         }
 

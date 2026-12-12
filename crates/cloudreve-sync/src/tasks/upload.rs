@@ -1,5 +1,6 @@
-use std::{path::PathBuf, str::FromStr, sync::Arc, time::SystemTime};
+use std::{path::Path, path::PathBuf, str::FromStr, sync::Arc, time::SystemTime};
 
+use crate::cfapi::snapshot::{FileSnapshot, SnapshotOpenError};
 use crate::utils::toast::send_conflict_toast;
 use crate::{
     drive::{placeholder::CrPlaceholder, utils::local_path_to_cr_uri},
@@ -58,6 +59,9 @@ pub struct UploadTask<'a> {
     cancel_token: CancellationToken,
     /// Reference to the in-memory progress map for real-time progress updates
     progress_map: Arc<DashMap<String, TaskProgress>>,
+    /// Reason the queue has to come back for this entry instead of marking it
+    /// done: the file was still being written, or it changed mid-upload.
+    requeue: Option<String>,
 }
 
 impl<'a> UploadTask<'a> {
@@ -81,6 +85,7 @@ impl<'a> UploadTask<'a> {
             remote_base,
             cancel_token: CancellationToken::new(),
             progress_map,
+            requeue: None,
         }
     }
 
@@ -89,6 +94,16 @@ impl<'a> UploadTask<'a> {
     pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
         self.cancel_token = token;
         self
+    }
+
+    /// Whether the queue must retry this entry instead of marking it done.
+    pub fn requeue_requested(&self) -> bool {
+        self.requeue.is_some()
+    }
+
+    /// Why the entry has to be retried.
+    pub fn requeue_reason(&self) -> &str {
+        self.requeue.as_deref().unwrap_or_default()
     }
 
     // Upload a local file/folder to cloud
@@ -230,6 +245,32 @@ impl<'a> UploadTask<'a> {
         }
     }
 
+    /// Take a quiescent snapshot of a file, deferring the upload while another
+    /// application is writing to it.
+    ///
+    /// A file that is open for writing is not at rest: its size and timestamp
+    /// still understate what the final content will be. Uploading it anyway is
+    /// what produced torn remote copies (issue #64), so the entry is left dirty
+    /// and the queue comes back once the file is stable.
+    async fn acquire_snapshot(&mut self, path: &Path) -> Result<Option<FileSnapshot>> {
+        match FileSnapshot::open(path).await {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(SnapshotOpenError::InUse) => {
+                info!(
+                    target: "tasks::upload",
+                    task_id = %self.task.task_id,
+                    local_path = %self.task.payload.local_path_display(),
+                    "File is open for writing by another application, deferring upload"
+                );
+                self.requeue = Some("file is open for writing".to_string());
+                Ok(None)
+            }
+            Err(SnapshotOpenError::Other(error)) => {
+                Err(error).context("failed to take a snapshot of the file being uploaded")
+            }
+        }
+    }
+
     async fn clear_file_content(&mut self) -> Result<()> {
         info!(
             target: "tasks::upload",
@@ -265,8 +306,17 @@ impl<'a> UploadTask<'a> {
 
     /// Upload a file using the new uploader module
     async fn upload_file_with_uploader(&mut self) -> Result<()> {
-        let local_file = self.local_file.as_ref().unwrap();
-        let file_size = local_file.local_file_info.file_size.unwrap_or(0);
+        let local_path = self.task.payload.local_path.clone();
+
+        // Take a quiescent snapshot before anything is sent. This fails while
+        // another application holds the file for writing, in which case the
+        // entry is not at rest and must not be uploaded at all (issue #64).
+        let snapshot = match self.acquire_snapshot(&local_path).await? {
+            Some(snapshot) => snapshot,
+            None => return Ok(()),
+        };
+
+        let file_size = snapshot.size();
         let is_new_file = self.inventory_meta.is_none();
 
         info!(
@@ -300,12 +350,13 @@ impl<'a> UploadTask<'a> {
         let params = UploadParams {
             local_path: self.task.payload.local_path.clone(),
             remote_uri: uri,
-            file_size,
             mime_type: None, // Could be detected from file extension
-            last_modified: local_file.local_file_info.last_modified.map(|t| {
+            // The snapshot, not the placeholder, is the authority on the
+            // timestamp: the placeholder metadata may describe a later write.
+            last_modified: snapshot.last_write().and_then(|t| {
                 t.duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as i64
+                    .ok()
+                    .map(|since| since.as_millis() as i64)
             }),
             overwrite: !is_new_file || self.task.payload.force_override,
             previous_version,
@@ -328,18 +379,18 @@ impl<'a> UploadTask<'a> {
 
         // Execute upload
         uploader
-            .upload(params, progress)
+            .upload(params, &snapshot, progress)
             .await
             .context("failed to upload file")?;
 
         // Update local file placeholder status after successful upload
-        self.finalize_upload().await?;
+        self.finalize_upload(&snapshot).await?;
 
         Ok(())
     }
 
     /// Finalize upload by updating local file placeholder
-    async fn finalize_upload(&mut self) -> Result<()> {
+    async fn finalize_upload(&mut self, snapshot: &FileSnapshot) -> Result<()> {
         // Get file info from server to confirm upload
         let uri = local_path_to_cr_uri(
             self.task.payload.local_path.clone(),
@@ -360,9 +411,43 @@ impl<'a> UploadTask<'a> {
             .await
             .context("failed to get file info after upload")?;
 
+        // The upload read one coherent version of the file, but the path may
+        // have been replaced while it ran: an application that saves by
+        // renaming leaves a different file behind. Marking that file in sync
+        // would stamp the uploaded metadata onto content that was never sent,
+        // and the later modification would be silently lost.
+        if !snapshot.matches_path()? {
+            warn!(
+                target: "tasks::upload",
+                task_id = %self.task.task_id,
+                local_path = %self.task.payload.local_path_display(),
+                "File changed while it was being uploaded, keeping it dirty"
+            );
+            self.commit_inventory_only(&file_info)?;
+            // The queue reschedules this entry instead of marking it done.
+            self.requeue = Some("file changed while it was uploaded".to_string());
+            return Ok(());
+        }
+
         self.file_uploaded(&file_info)
             .context("failed to commit uploaded file")?;
         Ok(())
+    }
+
+    /// Keep only the inventory in step with the remote version.
+    ///
+    /// The inventory must learn the version that was just stored, otherwise the
+    /// next attempt would propose a previous version the server no longer has
+    /// and be rejected as a conflict. The placeholder is left alone so the file
+    /// stays visibly unsynced until its current content has been uploaded.
+    fn commit_inventory_only(&mut self, file: &FileResponse) -> Result<()> {
+        let Some(local_file) = self.local_file.take() else {
+            return Ok(());
+        };
+        local_file
+            .with_remote_file(file)
+            .commit_inventory_only(self.inventory.clone())
+            .context("failed to record the uploaded version in inventory")
     }
 
     async fn create_empty_file_or_folder(&mut self) -> Result<()> {

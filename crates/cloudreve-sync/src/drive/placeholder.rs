@@ -241,6 +241,28 @@ impl CrPlaceholder {
         Ok(())
     }
 
+    /// Record the remote metadata in the inventory without touching the
+    /// placeholder.
+    ///
+    /// Used when the uploaded bytes are internally consistent but no longer
+    /// describe the file at the path, because the application replaced it while
+    /// the upload was running. The inventory still has to learn the new remote
+    /// version, otherwise the follow-up upload would present a stale previous
+    /// version and be rejected as a conflict; the placeholder must stay dirty
+    /// so that the replacement still gets uploaded.
+    pub fn commit_inventory_only(self, inventory: Arc<InventoryDb>) -> Result<()> {
+        let file_meta = self
+            .file_meta
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("File metadata is not set"))?;
+
+        inventory
+            .upsert(&MetadataEntry::from(file_meta))
+            .context("failed to upsert inventory")?;
+
+        Ok(())
+    }
+
     pub fn with_remote_file(mut self, file_info: &FileResponse) -> Self {
         // Parse RFC3339 time strings from Golang
         let created_at = DateTime::parse_from_rfc3339(&file_info.created_at)

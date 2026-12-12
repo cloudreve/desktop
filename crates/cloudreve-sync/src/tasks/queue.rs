@@ -8,6 +8,7 @@ use dashmap::DashMap;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{
     Mutex, Notify, Semaphore,
@@ -16,6 +17,13 @@ use tokio::sync::{
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+/// First retry delay for a deferred task; doubles on every further attempt.
+const DEFER_BASE_DELAY: Duration = Duration::from_secs(3);
+/// Highest power of two applied to the deferral backoff.
+const DEFER_MAX_EXPONENT: u32 = 7;
+/// Attempts before deferral gives up and leaves the entry to the next sync pass.
+const DEFER_MAX_ATTEMPTS: u32 = 10;
 
 #[derive(Debug, Clone)]
 pub struct TaskQueueConfig {
@@ -46,6 +54,8 @@ pub struct TaskQueue {
     task_handles: DashMap<String, JoinHandle<()>>,
     /// Maps task_id to local_path for running tasks, used for path-based cancellation
     task_paths: DashMap<String, String>,
+    /// Consecutive deferral count per task, used to back off between attempts.
+    defer_counts: DashMap<String, u32>,
 }
 
 impl TaskQueue {
@@ -79,6 +89,7 @@ impl TaskQueue {
             progress: Arc::new(DashMap::new()),
             task_handles: DashMap::new(),
             task_paths: DashMap::new(),
+            defer_counts: DashMap::new(),
         });
 
         queue.spawn_dispatcher(command_rx).await;
@@ -438,6 +449,18 @@ impl TaskQueue {
                     );
                 }
             }
+            Ok(TaskRunState::Deferred { reason }) => {
+                info!(
+                    target: "tasks::queue",
+                    drive = %self.drive_id,
+                    task_id = %task.task_id,
+                    path = %task.payload.local_path_display(),
+                    reason = %reason,
+                    "Task deferred, it will be retried"
+                );
+                self.reschedule_deferred(&task, reason).await;
+                return;
+            }
             Ok(TaskRunState::Cancelled) => {
                 if let Err(err) = self.inventory.update_task(
                     &task.task_id,
@@ -511,7 +534,13 @@ impl TaskQueue {
                     Arc::clone(&self.progress),
                 );
 
-                task_executor.execute().await?;
+                let outcome = task_executor.execute().await;
+                if task_executor.requeue_requested() {
+                    return Ok(TaskRunState::Deferred {
+                        reason: task_executor.requeue_reason().to_string(),
+                    });
+                }
+                outcome?;
             }
             TaskKind::Download => {
                 let mut task_executor = DownloadTask::new(
@@ -565,6 +594,78 @@ impl TaskQueue {
         // }
 
         Ok(TaskRunState::Completed)
+    }
+
+    /// Keep a deferred task pending and dispatch it again after a backoff.
+    ///
+    /// Deferral must never turn into "never uploaded": the entry stays in the
+    /// active set so the next attempt (or a later event) sees it, and a timer
+    /// guarantees an attempt happens even when no further filesystem event
+    /// arrives for the path.
+    async fn reschedule_deferred(self: &Arc<Self>, task: &QueuedTask, reason: String) {
+        let attempt = self.defer_counts.get(&task.task_id).map_or(1, |entry| *entry + 1);
+
+        if attempt > DEFER_MAX_ATTEMPTS {
+            self.defer_counts.remove(&task.task_id);
+            warn!(
+                target: "tasks::queue",
+                drive = %self.drive_id,
+                task_id = %task.task_id,
+                path = %task.payload.local_path_display(),
+                attempts = attempt - 1,
+                reason = %reason,
+                "Task stayed deferred for too long, leaving it to the next sync pass"
+            );
+            if let Err(error) = self.inventory.update_task(
+                &task.task_id,
+                TaskUpdate {
+                    status: Some(TaskStatus::Pending),
+                    error: Some(Some(reason)),
+                    ..Default::default()
+                },
+            ) {
+                warn!(target: "tasks::queue", task_id = %task.task_id, error = %error, "Failed to park deferred task");
+            }
+            self.cleanup_task_entry(&task.task_id).await;
+            return;
+        }
+
+        self.defer_counts.insert(task.task_id.clone(), attempt);
+        let delay = DEFER_BASE_DELAY * 2u32.pow((attempt - 1).min(DEFER_MAX_EXPONENT));
+
+        if let Err(error) = self.inventory.update_task(
+            &task.task_id,
+            TaskUpdate {
+                status: Some(TaskStatus::Pending),
+                error: Some(None),
+                ..Default::default()
+            },
+        ) {
+            warn!(target: "tasks::queue", task_id = %task.task_id, error = %error, "Failed to keep deferred task pending");
+        }
+
+        info!(
+            target: "tasks::queue",
+            drive = %self.drive_id,
+            task_id = %task.task_id,
+            path = %task.payload.local_path_display(),
+            attempt = attempt,
+            delay_secs = delay.as_secs(),
+            "Rescheduling deferred task"
+        );
+
+        let payload = task.payload.clone();
+        let task_id = task.task_id.clone();
+        let queue = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if queue.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Err(error) = queue.dispatch_task(task_id.clone(), payload) {
+                warn!(target: "tasks::queue", task_id = %task_id, error = %error, "Failed to redispatch deferred task");
+            }
+        });
     }
 
     #[allow(dead_code)]
@@ -705,6 +806,10 @@ impl TaskQueue {
 pub enum TaskRunState {
     Completed,
     Cancelled,
+    /// The entry could not be transferred yet (its file is still being written)
+    /// or it changed while it was transferred. It stays queued and is retried
+    /// after a backoff instead of being reported as done.
+    Deferred { reason: String },
 }
 
 enum QueueCommand {

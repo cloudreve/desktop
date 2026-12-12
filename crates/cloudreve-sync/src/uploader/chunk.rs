@@ -1,5 +1,6 @@
 //! Chunk-based upload logic with streaming support and progress tracking
 
+use crate::cfapi::snapshot::FileSnapshot;
 use crate::uploader::UploaderConfig;
 use crate::uploader::encrypt::EncryptionConfig;
 use crate::uploader::error::UploadError;
@@ -13,7 +14,7 @@ use futures::Stream;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::fs::File as StdFile;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -93,19 +94,14 @@ pub struct ChunkReader {
 impl ChunkReader {
     /// Create a new chunk reader for a specific byte range
     pub async fn new(
-        path: &Path,
+        file: File,
         offset: u64,
         size: u64,
         encryption: Option<EncryptionConfig>,
     ) -> Result<Self> {
-        // let placeholder = OpenOptions::new()
-        // .exclusive()
-        //     .open(path)
-        //     .context("failed to open file")?;
-        // let protected_handle = placeholder
-        //     .win32_handle()
-        //     .context("failed to get win32 handle")?;
-        let file = File::open(path).await.context("failed to open file")?;
+        // The file is handed in already opened by the caller: the upload holds
+        // one quiescent snapshot of it, so every chunk has to be read through
+        // that same handle instead of reopening the path.
         let mut reader = BufReader::with_capacity(STREAM_BUFFER_SIZE, file);
         reader.seek(SeekFrom::Start(offset)).await?;
 
@@ -195,13 +191,13 @@ impl ChunkStream {
         }
     }
 
-    /// Create a chunk stream from file path and chunk info
+    /// Create a chunk stream from an open snapshot handle and chunk info
     pub async fn from_chunk(
-        path: &Path,
+        file: File,
         chunk: &ChunkInfo,
         encryption: Option<EncryptionConfig>,
     ) -> Result<Self> {
-        let reader = ChunkReader::new(path, chunk.offset, chunk.size, encryption).await?;
+        let reader = ChunkReader::new(file, chunk.offset, chunk.size, encryption).await?;
         Ok(Self::new(reader))
     }
 }
@@ -288,7 +284,7 @@ impl ChunkUploader {
     /// based on the session's storage policy configuration.
     pub async fn upload_all<P: ProgressCallback + 'static>(
         &self,
-        local_path: &Path,
+        snapshot: &FileSnapshot,
         session: &mut UploadSession,
         progress_callback: Arc<P>,
         cancel_token: &CancellationToken,
@@ -297,7 +293,7 @@ impl ChunkUploader {
 
         info!(
             target: "uploader::chunk",
-            local_path = %local_path.display(),
+            local_path = %snapshot.path().display(),
             num_chunks = session.num_chunks(),
             policy_type = ?self.policy_type,
             concurrency = concurrency,
@@ -360,7 +356,7 @@ impl ChunkUploader {
         // Upload chunks with dynamic pool (works for any concurrency level)
         let result = self
             .upload_chunks_with_pool(
-                local_path,
+                snapshot,
                 session,
                 &pending_chunks,
                 encryption,
@@ -388,7 +384,7 @@ impl ChunkUploader {
     /// - Stops all uploads on first error
     async fn upload_chunks_with_pool(
         &self,
-        local_path: &Path,
+        snapshot: &FileSnapshot,
         session: &mut UploadSession,
         pending_chunks: &[usize],
         encryption: Option<EncryptionConfig>,
@@ -418,8 +414,11 @@ impl ChunkUploader {
             updated_at: session.updated_at,
         }));
 
-        // Local path needs to be owned for spawned tasks
-        let local_path = local_path.to_path_buf();
+        // Every worker reads through the one snapshot handle the upload owns,
+        // so the bytes of all chunks belong to a single point in time.
+        let file = snapshot
+            .try_clone()
+            .context("failed to clone the snapshot handle for chunk workers")?;
 
         // Spawn initial workers up to concurrency limit
         let mut handles = Vec::with_capacity(concurrency);
@@ -428,7 +427,7 @@ impl ChunkUploader {
             if let Some(chunk) = pool_state.next_chunk() {
                 pool_state.worker_started();
                 let handle = self.spawn_chunk_worker(
-                    local_path.clone(),
+                    file.try_clone().context("failed to clone snapshot handle")?,
                     chunk,
                     encryption.clone(),
                     Arc::clone(tracker),
@@ -477,7 +476,7 @@ impl ChunkUploader {
     /// Spawn a worker task to upload chunks from the pool
     fn spawn_chunk_worker(
         &self,
-        local_path: PathBuf,
+        file: StdFile,
         initial_chunk: ChunkInfo,
         encryption: Option<EncryptionConfig>,
         tracker: Arc<ProgressTracker>,
@@ -518,7 +517,7 @@ impl ChunkUploader {
                     &cr_client,
                     policy_type,
                     &config,
-                    &local_path,
+                    &file,
                     &chunk,
                     encryption.clone(),
                     &tracker,
@@ -684,7 +683,7 @@ async fn upload_chunk_with_retry(
     cr_client: &Arc<CrClient>,
     policy_type: PolicyType,
     config: &UploaderConfig,
-    local_path: &Path,
+    file: &StdFile,
     chunk: &ChunkInfo,
     encryption: Option<EncryptionConfig>,
     tracker: &Arc<ProgressTracker>,
@@ -717,8 +716,13 @@ async fn upload_chunk_with_retry(
             }
         }
 
-        // Create a fresh stream for each attempt
-        let inner_stream = ChunkStream::from_chunk(local_path, chunk, encryption.clone())
+        // Create a fresh stream for each attempt. Reading from the shared
+        // snapshot handle rather than reopening the path keeps a retry on the
+        // same bytes as the attempts around it.
+        let attempt_file = file
+            .try_clone()
+            .context("failed to clone the snapshot handle for a chunk attempt")?;
+        let inner_stream = ChunkStream::from_chunk(attempt_file.into(), chunk, encryption.clone())
             .await
             .map_err(|e| UploadError::FileReadError(format!("Failed to create stream: {}", e)))?;
 

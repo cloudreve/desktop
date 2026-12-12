@@ -16,6 +16,7 @@ pub use error::{UploadError, UploadResult};
 pub use progress::{ProgressCallback, ProgressUpdate};
 pub use session::UploadSession;
 
+use crate::cfapi::snapshot::FileSnapshot;
 use crate::inventory::InventoryDb;
 use cloudreve_api::{Client as CrClient, api::ExplorerApi};
 use reqwest::Client as HttpClient;
@@ -59,11 +60,9 @@ pub struct UploadParams {
     pub local_path: PathBuf,
     /// Remote URI (cloudreve path)
     pub remote_uri: String,
-    /// File size in bytes
-    pub file_size: u64,
     /// File MIME type (optional)
     pub mime_type: Option<String>,
-    /// Last modified timestamp (optional)
+    /// Last modified timestamp of the snapshot (optional)
     pub last_modified: Option<i64>,
     /// Whether to overwrite existing file (creates new version)
     pub overwrite: bool,
@@ -136,13 +135,14 @@ impl Uploader {
     pub async fn upload<P: ProgressCallback + 'static>(
         &self,
         params: UploadParams,
+        snapshot: &FileSnapshot,
         progress: P,
     ) -> Result<()> {
         info!(
             target: "uploader",
             local_path = %params.local_path.display(),
             remote_uri = %params.remote_uri,
-            file_size = params.file_size,
+            file_size = snapshot.size(),
             "Starting upload"
         );
 
@@ -163,14 +163,14 @@ impl Uploader {
                     );
                 }
                 self.cleanup_session(&session).await?;
-                self.create_session(&params).await?
+                self.create_session(&params, snapshot).await?
             }
             None => {
                 debug!(
                     target: "uploader",
                     "No existing session found, creating new one"
                 );
-                self.create_session(&params).await?
+                self.create_session(&params, snapshot).await?
             }
         };
 
@@ -181,7 +181,7 @@ impl Uploader {
         let progress = Arc::new(progress);
         let result = chunk_uploader
             .upload_all(
-                &params.local_path,
+                snapshot,
                 &mut session,
                 progress,
                 &self.cancel_token,
@@ -279,12 +279,16 @@ impl Uploader {
     }
 
     /// Create a new upload session via Cloudreve API
-    async fn create_session(&self, params: &UploadParams) -> Result<UploadSession> {
+    async fn create_session(
+        &self,
+        params: &UploadParams,
+        snapshot: &FileSnapshot,
+    ) -> Result<UploadSession> {
         use cloudreve_api::models::explorer::UploadSessionRequest;
 
         let request = UploadSessionRequest {
             uri: params.remote_uri.clone(),
-            size: params.file_size as i64,
+            size: snapshot.size() as i64,
             policy_id: "".to_string(),
             last_modified: params.last_modified,
             previous: if params.previous_version.is_empty() {
@@ -323,7 +327,7 @@ impl Uploader {
             params.drive_id.clone(),
             params.local_path.to_string_lossy().to_string(),
             params.remote_uri.clone(),
-            params.file_size,
+            snapshot.size(),
             credential,
         );
 
