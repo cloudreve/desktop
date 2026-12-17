@@ -1,7 +1,9 @@
 use crate::{
     cfapi::{
         metadata::Metadata,
-        placeholder::{ConvertOptions, LocalFileInfo, OpenOptions, UpdateOptions},
+        placeholder::{
+            ConvertOptions, LocalFileInfo, OpenOptions, PinOptions, PinState, UpdateOptions,
+        },
         placeholder_file::PlaceholderFile,
     },
     drive::utils::notify_shell_change,
@@ -13,7 +15,7 @@ use cloudreve_api::models::explorer::{FileResponse, file_type};
 use nt_time::FileTime;
 use std::{
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use uuid::Uuid;
@@ -35,6 +37,49 @@ use windows::{
     core::PCWSTR,
 };
 use windows_core::PROPVARIANT;
+
+/// Downloads the whole content of an online-only file. Returns when it is on disk.
+pub async fn hydrate_file(path: PathBuf) -> Result<()> {
+    tokio::task::spawn_blocking(move || OpenOptions::new().open_win32(&path)?.hydrate(0..))
+        .await
+        .context("hydration thread failed")?
+        .context("failed to hydrate placeholder")
+}
+
+/// Shows an ignored file or folder, with everything in it, as excluded from sync in Explorer.
+/// Otherwise Windows shows it as waiting for its upload.
+pub fn mark_excluded(path: &Path) {
+    let Ok(info) = LocalFileInfo::from_path(path) else {
+        return;
+    };
+    // A placeholder still belongs to the cloud, so its own state is right.
+    if !info.exists || info.is_placeholder() || info.pinned() == PinState::Excluded {
+        return;
+    }
+    let mut options = PinOptions::default();
+    if info.is_directory {
+        options.recurse();
+    }
+    if let Err(e) = OpenOptions::new()
+        .open(path)
+        .and_then(|mut file| file.mark_pin(PinState::Excluded, options).map(|_| ()))
+    {
+        tracing::debug!(target: "drive::placeholder", path = %path.display(), error = %e, "Failed to mark as excluded");
+    }
+}
+
+/// Undoes [`mark_excluded`] for one file or folder that is synced again.
+pub fn clear_excluded(path: &Path, info: &LocalFileInfo) {
+    if info.pinned() != PinState::Excluded {
+        return;
+    }
+    if let Err(e) = OpenOptions::new().open(path).and_then(|mut file| {
+        file.mark_pin(PinState::Unspecified, PinOptions::default())
+            .map(|_| ())
+    }) {
+        tracing::warn!(target: "drive::placeholder", path = %path.display(), error = %e, "Failed to clear the excluded state");
+    }
+}
 
 pub struct CrPlaceholder {
     pub local_file_info: LocalFileInfo,
@@ -124,6 +169,7 @@ impl CrPlaceholder {
         let file_meta = self.file_meta.as_ref().unwrap();
 
         if self.local_file_info.exists {
+            clear_excluded(&self.local_path, &self.local_file_info);
             if !self.local_file_info.is_placeholder() {
                 let primary_entity = OsString::from(file_meta.etag.clone());
                 let blob = primary_entity.into_encoded_bytes();

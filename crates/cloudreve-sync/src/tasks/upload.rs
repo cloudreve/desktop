@@ -93,6 +93,9 @@ impl<'a> UploadTask<'a> {
 
     // Upload a local file/folder to cloud
     pub async fn execute(&mut self) -> Result<()> {
+        // Cancelling a task only drops this future, so this is what stops the chunk workers
+        let _stop_workers = self.cancel_token.clone().drop_guard();
+
         // Get local file info
         let placeholder_file = CrPlaceholder::new(
             &self.task.payload.local_path,
@@ -314,7 +317,10 @@ impl<'a> UploadTask<'a> {
         };
 
         // Create uploader configuration
-        let config = UploaderConfig::default();
+        let config = UploaderConfig {
+            interrupt_active_chunks: true,
+            ..Default::default()
+        };
 
         // Create uploader
         let uploader = Uploader::new(self.cr_client.clone(), self.inventory.clone(), config)

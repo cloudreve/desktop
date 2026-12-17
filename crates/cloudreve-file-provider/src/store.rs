@@ -1,6 +1,6 @@
 use crate::model::{ConflictRecord, Item, MutationRecord, ProviderError, ROOT, WORKING_SET};
 use anyhow::{Context, Result, ensure};
-use cloudreve_sync::DriveConfig;
+use cloudreve_sync::{DriveConfig, drive::ignore::is_ignore_file};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,8 +19,7 @@ const HISTORY_LIMIT: usize = 64;
 pub fn atomic_write(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().context("Missing storage directory")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut temporary, value)?;
-    temporary.flush()?;
+    temporary.write_all(&serde_json::to_vec(value)?)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|e| e.error)?;
     File::open(parent)?.sync_all()?;
@@ -28,7 +27,8 @@ pub fn atomic_write(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    serde_json::from_reader(File::open(path)?)
+    // Not from_reader: it asks the system for one byte at a time
+    serde_json::from_slice(&fs::read(path)?)
         .with_context(|| format!("Cannot read {}", path.display()))
 }
 
@@ -192,6 +192,8 @@ pub struct Snapshot {
     pub mutations: BTreeMap<String, MutationRecord>,
     #[serde(default)]
     pub conflicts: BTreeMap<String, ConflictRecord>,
+    #[serde(default)]
+    pub keep_downloaded: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -216,6 +218,7 @@ impl Default for Snapshot {
             enumerated_directories: BTreeSet::new(),
             mutations: BTreeMap::new(),
             conflicts: BTreeMap::new(),
+            keep_downloaded: false,
         }
     }
 }
@@ -267,8 +270,13 @@ impl Snapshot {
 
     pub fn replace(&mut self, mut items: BTreeMap<String, Item>) {
         for item in items.values_mut() {
-            item.mark_conflict(self.conflicts.get(&item.id)
-                .filter(|record| record.resolved.is_none()).map(|record| record.id.clone()));
+            let conflict = self.conflicts.get(&item.id)
+                .filter(|record| record.resolved.is_none()).map(|record| record.id.clone());
+            // Everything below the top level inherits from its folder. Ignore files must be on
+            // disk, because their rules are read from there.
+            let keep = self.keep_downloaded && item.parent_id == ROOT
+                || !item.folder && is_ignore_file(Path::new(&item.name));
+            item.mark(conflict, keep);
         }
         self.enumerated_directories
             .retain(|id| items.get(id).is_some_and(|item| item.folder));

@@ -1,25 +1,27 @@
 use crate::{
     cfapi::{
         metadata::Metadata,
-        placeholder::{LocalFileInfo, PinState},
+        placeholder::{LocalFileInfo, OpenOptions, PinState, UpdateOptions},
         placeholder_file::PlaceholderFile,
     },
     drive::{
+        commands::MountCommand,
+        ignore::{is_ignore_file, unsynced_ignore_file},
         mounts::Mount,
-        placeholder::CrPlaceholder,
+        placeholder::{CrPlaceholder, clear_excluded, hydrate_file, mark_excluded},
         utils::{local_path_to_cr_uri, remote_path_to_local_relative_path},
     },
-    inventory::{ConflictState, FileMetadata, MetadataEntry},
+    inventory::{ConflictState, FileMetadata, MetadataEntry, NewTaskRecord, TaskStatus},
     tasks::TaskPayload,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use cloudreve_api::{
     ApiError,
-    api::explorer::ExplorerApiExt,
+    api::{ExplorerApi, explorer::ExplorerApiExt},
     error::ErrorCode,
     models::{
-        explorer::{FileResponse, file_type, metadata},
+        explorer::{DeleteFileService, FileResponse, file_type, metadata},
         uri::CrUri,
     },
 };
@@ -127,6 +129,10 @@ pub type GroupedFsEvents = HashMap<EventKind, Vec<Event>>;
 
 const REMOTE_PAGE_SIZE: i32 = 1000;
 
+/// Activity types shown in the tray popup. These records are never queued as tasks.
+pub(crate) const DELETED: &str = "delete";
+const REMOVED_FROM_CLOUD: &str = "remove_from_cloud";
+
 /// Groups filesystem events by their first-level EventKind.
 ///
 /// This function groups events into a HashMap where the key is the first-level EventKind
@@ -204,6 +210,10 @@ enum SyncAction {
         path: PathBuf,
         remote: FileResponse,
     },
+    // Download the content of an up-to-date placeholder
+    Hydrate {
+        path: PathBuf,
+    },
     DeleteLocalAndInventory {
         path: PathBuf,
         skip_if_not_empty: bool,
@@ -247,6 +257,15 @@ struct WalkRequest {
 struct SyncPlan {
     actions: Vec<SyncAction>,
     walk_requests: Vec<WalkRequest>,
+    ignored: Vec<(PathBuf, FileResponse)>,
+    download_all: bool,
+}
+
+impl SyncPlan {
+    /// Ignore files always stay on disk: their rules apply before anyone opens them.
+    fn keeps_local(&self, path: &Path) -> bool {
+        self.download_all || is_ignore_file(path)
+    }
 }
 
 // Debug print for SyncPlan
@@ -369,8 +388,21 @@ fn generate_conflict_path(path: &Path) -> PathBuf {
     conflict_path
 }
 
+/// Marks an online folder as fully listed, so Windows does not request its children on first access.
+fn mark_folder_populated(directory: &Path) -> windows::core::Result<()> {
+    OpenOptions::new()
+        .write_access()
+        .open(directory)?
+        .update(
+            UpdateOptions::default().mark_in_sync().has_no_children(),
+            None,
+        )
+        .map(|_| ())
+}
+
 fn next_child_mode(mode: SyncMode) -> SyncMode {
     match mode {
+        SyncMode::ApplyIgnoreFiles => SyncMode::ApplyIgnoreFiles,
         SyncMode::FullHierarchy => SyncMode::FullHierarchy,
         SyncMode::PathAndFirstLayer => SyncMode::PathOnly,
         SyncMode::PathOnly => SyncMode::PathOnly,
@@ -415,7 +447,163 @@ impl Mount {
         }
 
         drop(_sync_guard);
+        self.apply_changed_ignore_files().await?;
         aggregate_error.into_result()
+    }
+
+    /// Queues a sync for every folder whose ignore files changed: what they now exclude leaves the
+    /// cloud, and what they no longer exclude is uploaded again.
+    pub(crate) async fn apply_changed_ignore_files(&self) -> Result<()> {
+        let matcher = self.ignore_matcher.read().await;
+        let local_paths = matcher.take_changed();
+        if local_paths.is_empty() {
+            return Ok(());
+        }
+        // Uploads that are still queued would put ignored files back in the cloud
+        for task in self.task_queue.list_active_tasks()? {
+            if matcher.is_match(&task.local_path) {
+                self.task_queue.cancel_by_path(&task.local_path).await?;
+            }
+        }
+        drop(matcher);
+        self.command_tx
+            .send(MountCommand::Sync {
+                local_paths,
+                mode: SyncMode::ApplyIgnoreFiles,
+                user_initiated: false,
+            })
+            .context("failed to send sync command")
+    }
+
+    /// Deletes ignored entries from the cloud, once all of their content is on this device.
+    ///
+    /// shortcut: online-only files are downloaded one by one while other syncs wait, move this to
+    /// the task queue if people ignore large folders that they never downloaded.
+    async fn remove_ignored_from_cloud(
+        &self,
+        entries: Vec<(PathBuf, FileResponse)>,
+        aggregate_error: &mut SyncAggregateError,
+    ) -> Result<()> {
+        let (drive_id, sync_root) = {
+            let config = self.config.read().await;
+            (Uuid::parse_str(&config.id)?, config.sync_path.clone())
+        };
+
+        let mut uris: HashMap<String, PathBuf> = HashMap::new();
+        for (path, remote) in entries {
+            match self.keep_on_device(&path, &remote, &sync_root, &drive_id).await {
+                Ok(()) => {
+                    mark_excluded(&path);
+                    uris.insert(remote.path, path);
+                }
+                Err(err) => {
+                    tracing::error!(target: "drive::sync", id = %self.id, path = %path.display(), error = ?err, "Ignored entry stays in the cloud, it is not fully on this device");
+                    self.record_deletion(REMOVED_FROM_CLOUD, &path, Some(format!("{err:#}")));
+                    aggregate_error.push(path, err);
+                }
+            }
+        }
+        if uris.is_empty() {
+            return Ok(());
+        }
+
+        let result = self
+            .cr_client
+            .delete_files(&DeleteFileService {
+                uris: uris.keys().cloned().collect(),
+                unlink: None,
+                skip_soft_delete: None,
+            })
+            .await;
+        // Some entries can fail while the others are deleted
+        let failed: HashSet<String> = match &result {
+            Ok(_) => HashSet::new(),
+            Err(ApiError::BatchError {
+                aggregated_errors: Some(errors),
+                ..
+            }) => errors.keys().cloned().collect(),
+            Err(_) => uris.keys().cloned().collect(),
+        };
+        let mut removed = Vec::new();
+        for (uri, path) in uris {
+            if failed.contains(&uri) {
+                let err = anyhow::anyhow!("failed to delete from the cloud: {:?}", result.as_ref().err());
+                self.record_deletion(REMOVED_FROM_CLOUD, &path, Some(err.to_string()));
+                aggregate_error.push(path, err);
+            } else {
+                tracing::info!(target: "drive::sync", id = %self.id, path = %path.display(), "Removed ignored entry from the cloud");
+                self.record_deletion(REMOVED_FROM_CLOUD, &path, None);
+                removed.push(path);
+            }
+        }
+        self.update_inventory_for_deletions(&removed)
+    }
+
+    /// Downloads whatever is still online-only, then turns everything into regular files. Otherwise
+    /// a later sync would see placeholders without a remote file and delete them.
+    async fn keep_on_device(
+        &self,
+        path: &PathBuf,
+        remote: &FileResponse,
+        sync_root: &PathBuf,
+        drive_id: &Uuid,
+    ) -> Result<()> {
+        if self.ignore_matcher.read().await.is_excluded(path) {
+            anyhow::bail!("{} is not synced to this device", path.display());
+        }
+        let remote_is_dir = remote.file_type == file_type::FOLDER;
+        let mut local = LocalFileInfo::from_path(path)?;
+        if !local.exists {
+            CrPlaceholder::new(path.clone(), sync_root.clone(), *drive_id)
+                .with_remote_file(remote)
+                .commit(self.inventory.clone())?;
+            local = LocalFileInfo::from_path(path)?;
+        }
+        if local.is_directory != remote_is_dir {
+            anyhow::bail!("{} is a file on one side and a folder on the other", path.display());
+        }
+
+        if remote_is_dir {
+            if local.partial_on_disk() {
+                mark_folder_populated(path).context("failed to mark folder as populated")?;
+            }
+            let (_, children) = self.list_remote_children(path).await?;
+            for (child, remote) in &children {
+                Box::pin(self.keep_on_device(child, remote, sync_root, drive_id)).await?;
+            }
+        } else if local.partial_on_disk() && local.file_size != Some(0) {
+            hydrate_file(path.clone()).await?;
+        }
+
+        if local.is_placeholder() {
+            OpenOptions::new()
+                .write_access()
+                .exclusive()
+                .open_with_retry(path)
+                .await
+                .and_then(|mut placeholder| placeholder.revert())
+                .with_context(|| format!("failed to detach {} from the cloud", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Adds a finished entry to the recent activity in the tray popup.
+    pub(crate) fn record_deletion(&self, kind: &str, path: &Path, error: Option<String>) {
+        let mut record = NewTaskRecord::new(
+            Uuid::new_v4(),
+            self.id.clone(),
+            kind,
+            path.to_string_lossy(),
+        )
+        .with_status(match error {
+            None => TaskStatus::Completed,
+            Some(_) => TaskStatus::Failed,
+        })
+        .with_progress(1.0);
+        record.error = error;
+        if let Err(err) = self.inventory.insert_task_if_not_exist(&record) {
+            tracing::warn!(target: "drive::sync", id = %self.id, path = %path.display(), error = ?err, "Failed to record deletion");
+        }
     }
 
     async fn sync_group(
@@ -434,6 +622,10 @@ impl Mount {
             prefetched = prefetched_remote_files.is_some(),
             "Queued grouped sync"
         );
+
+        if self.is_stopped() {
+            anyhow::bail!("the drive was disconnected");
+        }
 
         let mut aggregate_error = SyncAggregateError::new(format!(
             "Mount {} sync_group({})",
@@ -515,6 +707,8 @@ impl Mount {
         let SyncPlan {
             actions,
             walk_requests,
+            ignored,
+            ..
         } = plan;
         let (immediate_walks, deferred_walks): (Vec<_>, Vec<_>) = walk_requests
             .into_iter()
@@ -525,6 +719,13 @@ impl Mount {
 
         if let Err(err) = self
             .process_sync_plan_actions_list(&actions, &mut aggregate_error)
+            .await
+        {
+            aggregate_error.push(parent.clone(), err);
+        }
+
+        if let Err(err) = self
+            .remove_ignored_from_cloud(ignored, &mut aggregate_error)
             .await
         {
             aggregate_error.push(parent.clone(), err);
@@ -548,6 +749,14 @@ impl Mount {
         for action in actions {
             self.process_action(action, &sync_root, &drive_id, aggregate_error)
                 .await;
+            if let SyncAction::CreatePlaceholderAndInventory { path, remote }
+            | SyncAction::UpdateInventoryFromRemote { path, remote, .. } = action
+                && remote.size == 0
+                && is_ignore_file(path)
+            {
+                // A blank file has nothing to download, so no file event follows
+                self.ignore_matcher.read().await.mark_changed(path);
+            }
         }
 
         Ok(())
@@ -650,6 +859,22 @@ impl Mount {
                     aggregate_error.push(path.clone(), anyhow::Error::from(err));
                 }
             }
+            SyncAction::Hydrate { path } => {
+                // Also fails when this download is already queued. The next sync retries the rest.
+                if let Err(err) = self
+                    .task_queue
+                    .enqueue(TaskPayload::download(path.clone()))
+                    .await
+                {
+                    tracing::debug!(
+                        target: "drive::sync",
+                        id = %self.id,
+                        path = %path.display(),
+                        error = ?err,
+                        "Hydration not queued"
+                    );
+                }
+            }
             SyncAction::DeleteLocalAndInventory {
                 path,
                 skip_if_not_empty,
@@ -687,7 +912,9 @@ impl Mount {
                         "Failed to delete local file/folder and inventory entry"
                     );
                     aggregate_error.push(path.clone(), anyhow::Error::from(err));
-                };
+                } else if cr_placeholder.local_file_info.exists {
+                    self.record_deletion(DELETED, path, None);
+                }
                 self.event_blocker
                     .register_once(&EventKind::Remove(RemoveKind::Any), path.clone());
             }
@@ -911,24 +1138,54 @@ impl Mount {
         local_files: &HashMap<PathBuf, LocalFileInfo>,
         inventory_entries: &HashMap<PathBuf, FileMetadata>,
     ) -> SyncPlan {
-        let mut plan = SyncPlan::default();
+        let mut plan = SyncPlan {
+            download_all: self.config.read().await.disable_virtual_files,
+            ..Default::default()
+        };
         let matcher = self.ignore_matcher.read().await;
 
         for path in paths {
-            if matcher.is_match(path) {
+            let remote = remote_files.get(path);
+            let local_info = local_files
+                .get(path)
+                .cloned()
+                .unwrap_or_else(LocalFileInfo::missing);
+            let is_dir = local_info.is_directory
+                || remote.is_some_and(|file| file.file_type == file_type::FOLDER);
+            if matcher.is_match_as(path, is_dir) {
                 tracing::trace!(
                     target: "drive::sync",
                     id = %self.id,
                     path = %path.display(),
                     "Skipping ignored path in sync plan"
                 );
+                mark_excluded(path);
+                if let Some(remote) = remote
+                    && mode == SyncMode::ApplyIgnoreFiles
+                    && local_info.exists
+                    && matcher.is_match_by_file(path, is_dir)
+                {
+                    plan.ignored.push((path.clone(), remote.clone()));
+                } else if remote.is_some()
+                    && mode != SyncMode::ApplyIgnoreFiles
+                    && local_info.is_directory
+                    && inventory_entries.contains_key(path)
+                    && let Some(file) = unsynced_ignore_file(path)
+                {
+                    // This folder was synced, and got its ignore file while the app was closed
+                    matcher.mark_changed(&file);
+                }
                 continue;
             }
-            let local_info = local_files
-                .get(path)
-                .cloned()
-                .unwrap_or_else(LocalFileInfo::missing);
-            let remote = remote_files.get(path);
+            clear_excluded(path, &local_info);
+            if mode != SyncMode::ApplyIgnoreFiles
+                && local_info.exists
+                && !local_info.in_sync()
+                && is_ignore_file(path)
+            {
+                // Added while the app was closed, so there was no file event for it
+                matcher.mark_changed(path);
+            }
             let inventory = inventory_entries.get(path);
             self.plan_entry_actions(path, mode, remote, &local_info, inventory, &mut plan);
         }
@@ -954,17 +1211,33 @@ impl Mount {
                 inventory,
                 plan,
             ),
-            (Some(remote_entry), false) => {
-                plan.actions
-                    .push(SyncAction::CreatePlaceholderAndInventory {
-                        path: path.clone(),
-                        remote: remote_entry.clone(),
-                    });
-            }
+            (Some(remote_entry), false) => self.plan_create(path, remote_entry, plan),
             (None, true) => {
                 self.plan_entry_with_local_only(path, mode, local, inventory, plan);
             }
             (None, false) => {}
+        }
+    }
+
+    /// Plans an entry that is missing locally, with its content if that has to be on disk.
+    fn plan_create(&self, path: &PathBuf, remote: &FileResponse, plan: &mut SyncPlan) {
+        plan.actions
+            .push(SyncAction::CreatePlaceholderAndInventory {
+                path: path.clone(),
+                remote: remote.clone(),
+            });
+        if remote.file_type == file_type::FOLDER {
+            if plan.download_all {
+                self.insert_walk_request(
+                    path.clone(),
+                    SyncMode::FullHierarchy,
+                    WalkReason::ModePropagation,
+                    WalkTiming::Deferred,
+                    plan,
+                );
+            }
+        } else if remote.size > 0 && plan.keeps_local(path) {
+            plan.actions.push(SyncAction::Hydrate { path: path.clone() });
         }
     }
 
@@ -993,11 +1266,7 @@ impl Mount {
                 });
             }
 
-            plan.actions
-                .push(SyncAction::CreatePlaceholderAndInventory {
-                    path: path.clone(),
-                    remote: remote.clone(),
-                });
+            self.plan_create(path, remote, plan);
             return;
         }
 
@@ -1027,8 +1296,15 @@ impl Mount {
             return;
         }
 
-        if !etag_match || !modify_date_match {
+        // Nobody reported an edit that was made while the app was closed
+        let edited = !local.is_placeholder() || !local.in_sync();
+        if !etag_match || !modify_date_match || edited {
             self.plan_file_actions(path, remote, local, inventory, plan);
+        } else if local.partial_on_disk()
+            && local.file_size != Some(0)
+            && plan.keeps_local(path)
+        {
+            plan.actions.push(SyncAction::Hydrate { path: path.clone() });
         }
     }
 
@@ -1045,8 +1321,9 @@ impl Mount {
         }
 
         if local.is_directory {
-            let hydrated = local.is_folder_populated();
-            if !hydrated {
+            // A regular folder was never in the cloud, so it must not be deleted.
+            let is_placeholder = local.is_placeholder();
+            if is_placeholder && local.partial_on_disk() {
                 plan.actions.push(SyncAction::DeleteLocalAndInventory {
                     path: path.clone(),
                     skip_if_not_empty: false,
@@ -1054,11 +1331,13 @@ impl Mount {
                 return;
             }
 
-            self.maybe_enqueue_walk_for_directory(path, mode, local, true, hydrated, plan);
-            plan.actions.push(SyncAction::DeleteLocalAndInventory {
-                path: path.clone(),
-                skip_if_not_empty: true,
-            });
+            self.maybe_enqueue_walk_for_directory(path, mode, local, true, true, plan);
+            if is_placeholder {
+                plan.actions.push(SyncAction::DeleteLocalAndInventory {
+                    path: path.clone(),
+                    skip_if_not_empty: true,
+                });
+            }
             plan.actions
                 .push(SyncAction::CreateRemoteFolderIfExist { path: path.clone() });
             return;
@@ -1106,11 +1385,17 @@ impl Mount {
                 remote: remote.clone(),
             });
         } else {
+            let keeps_local = plan.keeps_local(path);
             plan.actions.push(SyncAction::UpdateInventoryFromRemote {
                 path: path.clone(),
                 remote: remote.clone(),
-                invalidate_all: !local.partial_on_disk(),
+                // An interrupted hydration can leave ranges of the old version, so drop those too
+                // before the new version is filled in.
+                invalidate_all: keeps_local || !local.partial_on_disk(),
             });
+            if keeps_local && remote.size > 0 {
+                plan.actions.push(SyncAction::Hydrate { path: path.clone() });
+            }
         }
     }
 
@@ -1135,8 +1420,8 @@ impl Mount {
 
         if matches!(
             parent_mode,
-            SyncMode::FullHierarchy | SyncMode::PathAndFirstLayer
-        ) && (local.is_folder_populated() || !local.is_placeholder())
+            SyncMode::FullHierarchy | SyncMode::ApplyIgnoreFiles | SyncMode::PathAndFirstLayer
+        ) && (plan.download_all || local.is_folder_populated() || !local.is_placeholder())
         {
             let mode = next_child_mode(parent_mode);
             self.insert_walk_request(
@@ -1249,6 +1534,22 @@ impl Mount {
     }
 
     async fn collect_child_targets(&self, directory: &PathBuf) -> Result<CollectChildResult> {
+        let (remote_children, remote_files) = self.list_remote_children(directory).await?;
+
+        let download_all = self.config.read().await.disable_virtual_files;
+        if download_all && LocalFileInfo::from_path(directory)?.partial_on_disk() {
+            // This sync creates the children, so Windows must not request them on first access.
+            if let Err(err) = mark_folder_populated(directory) {
+                tracing::warn!(
+                    target: "drive::sync",
+                    id = %self.id,
+                    directory = %directory.display(),
+                    error = %err,
+                    "Failed to mark folder as populated"
+                );
+            }
+        }
+
         let dir_clone = directory.clone();
         let mut children = Vec::new();
         match fs::read_dir(&dir_clone) {
@@ -1266,18 +1567,25 @@ impl Mount {
             }
         };
 
-        let (remote_children, remote_files) = self.list_remote_children(directory).await?;
-
         let matcher = self.ignore_matcher.read().await;
         let mut dedup: HashSet<PathBuf> = HashSet::new();
         for child in children.into_iter().chain(remote_children.into_iter()) {
-            if matcher.is_match(&child) {
+            let ignored = match remote_files.get(&child) {
+                // Kept when an ignore file excludes it, the sync plan decides what happens to it
+                Some(file) => {
+                    let is_dir = file.file_type == file_type::FOLDER;
+                    matcher.is_match_as(&child, is_dir) && !matcher.is_match_by_file(&child, is_dir)
+                }
+                None => matcher.is_match(&child),
+            };
+            if ignored {
                 tracing::trace!(
                     target: "drive::sync",
                     id = %self.id,
                     path = %child.display(),
                     "Skipping ignored path during child collection"
                 );
+                mark_excluded(&child);
                 continue;
             }
             dedup.insert(child);

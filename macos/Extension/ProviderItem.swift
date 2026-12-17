@@ -23,6 +23,13 @@ struct RemoteItem: Decodable {
     let shared: Bool
     let noAccess: Bool
     let conflictId: String?
+    let keepDownloaded: Bool
+    let ignoreChanged: Bool?
+}
+
+/// Keep in step with IGNORE_FILES in drive/ignore.rs.
+func isIgnoreFile(_ name: String) -> Bool {
+    [".ignore", ".cloudreveignore"].contains(name.lowercased())
 }
 
 func backendIdentifier(_ identifier: NSFileProviderItemIdentifier) -> String {
@@ -85,7 +92,10 @@ final class ProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDecora
         if remote.deletable { result.insert(.allowsDeleting) }
         return result
     }
-    var contentPolicy: NSFileProviderContentPolicy { .downloadLazily }
+    var contentPolicy: NSFileProviderContentPolicy {
+        if remote.keepDownloaded { return .downloadEagerlyAndKeepDownloaded }
+        return itemIdentifier == .rootContainer ? .downloadLazily : .inherited
+    }
     var userInfo: [AnyHashable: Any]? { ["cloudreveConflict": remote.conflictId != nil] }
     var decorations: [NSFileProviderItemDecorationIdentifier]? {
         var result: [NSFileProviderItemDecorationIdentifier] = []
@@ -110,5 +120,27 @@ final class ProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDecora
         if let date = formatter.date(from: value) { return date }
         formatter.formatOptions = [.withInternetDateTime]
         return formatter.date(from: value)
+    }
+}
+
+/// Where the next page starts. macOS asks a new enumerator for every page, so the page itself has to
+/// say all of it. It expires when the drive changes in between.
+struct EnumerationPage: Equatable {
+    var anchor: String?
+    var offset = 0
+    var byDate = false
+}
+
+extension EnumerationPage {
+    init?(_ page: NSFileProviderPage) {
+        if page.rawValue == NSFileProviderPage.initialPageSortedByName as Data { self.init(); return }
+        if page.rawValue == NSFileProviderPage.initialPageSortedByDate as Data { self.init(byDate: true); return }
+        let parts = String(decoding: page.rawValue, as: UTF8.self).split(separator: "|")
+        guard parts.count == 3, let offset = Int(parts[1]), offset >= 0 else { return nil }
+        self.init(anchor: String(parts[0]), offset: offset, byDate: parts[2] == "date")
+    }
+
+    static func data(anchor: String, offset: Int, byDate: Bool) -> NSFileProviderPage {
+        NSFileProviderPage(Data("\(anchor)|\(offset)|\(byDate ? "date" : "name")".utf8))
     }
 }

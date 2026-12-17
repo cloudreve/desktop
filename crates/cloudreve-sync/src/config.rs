@@ -1,8 +1,19 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
+
+/// Write a file atomically
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    let temporary = path.with_extension("tmp");
+    let mut file = fs::File::create(&temporary)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    Ok(fs::rename(temporary, path)?)
+}
 
 /// Global config manager instance
 static CONFIG_MANAGER: OnceLock<ConfigManager> = OnceLock::new();
@@ -147,14 +158,15 @@ impl ConfigManager {
             }
         }
 
-        let config = self.config.read().map_err(|e| {
-            anyhow::anyhow!("Failed to acquire read lock on config: {}", e)
+        // Also keeps two saves from writing at the same time
+        let config = self.config.write().map_err(|e| {
+            anyhow::anyhow!("Failed to acquire write lock on config: {}", e)
         })?;
 
         let content =
             serde_json::to_string_pretty(&*config).context("Failed to serialize config")?;
 
-        fs::write(&self.config_path, content).context("Failed to write config file")?;
+        write_atomic(&self.config_path, &content).context("Failed to write config file")?;
 
         tracing::debug!(target: "config", path = %self.config_path.display(), "Configuration saved");
 

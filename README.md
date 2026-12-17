@@ -15,7 +15,9 @@ A cross-platform desktop client for [Cloudreve](https://github.com/cloudreve/Clo
 ## Features
 
 - **Real-time bidirectional sync** powered by Cloudreve SSE events
-- **On-demand file hydration & eviction** — browse your entire cloud drive locally while downloading files only when opened
+- **On-demand file hydration & eviction** — browse your entire cloud drive locally while downloading files only when opened; virtual files can be turned off per drive to keep everything downloaded
+- **Ignore files** — gitignore-style rules per drive in the settings, or per folder in a `.ignore` or `.cloudreveignore` file (a blank one ignores the whole folder); adding a file deletes what it matches from the cloud and keeps it on the device, removing it uploads everything again
+- **Choose what to sync** (Windows) — tick the cloud folders you want on this PC, and sync more folders of the same account to places of their own, including external NTFS drives that are not always plugged in
 - **Native Explorer & Finder integration**
   - **Windows Explorer**: context menus, cloud thumbnails, and custom sync states
   - **macOS Finder**: state badges (shared, no access, conflict), scoped manual sync actions, View online, conflict resolution, and native menu-bar popover

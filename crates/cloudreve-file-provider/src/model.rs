@@ -34,6 +34,8 @@ pub struct Item {
     pub no_access: bool,
     #[serde(default)]
     pub conflict_id: Option<String>,
+    #[serde(default)]
+    pub keep_downloaded: bool,
 }
 
 impl Item {
@@ -109,6 +111,7 @@ impl Item {
             shared,
             no_access,
             conflict_id: None,
+            keep_downloaded: false,
         })
     }
 
@@ -126,17 +129,22 @@ impl Item {
         Ok(())
     }
 
-    pub(crate) fn mark_conflict(&mut self, id: Option<String>) {
+    /// Both marks are local, so they follow the remote metadata version.
+    pub(crate) fn mark(&mut self, conflict: Option<String>, keep_downloaded: bool) {
         self.metadata_version = self
             .metadata_version
             .split(':')
             .next()
             .unwrap_or_default()
             .into();
-        if let Some(id) = &id {
+        if let Some(id) = &conflict {
             self.metadata_version.push_str(&format!(":{id}"));
         }
-        self.conflict_id = id;
+        if keep_downloaded {
+            self.metadata_version.push_str(":keep");
+        }
+        self.conflict_id = conflict;
+        self.keep_downloaded = keep_downloaded;
     }
 }
 
@@ -145,6 +153,7 @@ impl Item {
 pub enum Operation {
     Anchor,
     Reconcile,
+    IgnoredItems,
     SyncItems {
         ids: Vec<String>,
         #[serde(default)]
@@ -174,6 +183,10 @@ pub enum Operation {
     Fetch {
         id: String,
         version: Option<String>,
+        destination: PathBuf,
+    },
+    Thumbnail {
+        id: String,
         destination: PathBuf,
     },
     Create {

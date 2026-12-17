@@ -10,7 +10,10 @@ import {
   DialogTitle,
   Typography,
   LinearProgress,
+  MenuItem,
+  Select,
   Stack,
+  Switch,
   TextField,
   Tooltip,
   Link,
@@ -25,6 +28,8 @@ import {
   RefreshRounded,
   FilterListRounded,
   SyncRounded,
+  ChecklistRounded,
+  CreateNewFolderOutlined,
 } from "@mui/icons-material";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -36,6 +41,7 @@ import {  SecondaryButton, SecondaryErrorButton } from "../../common/StyledCompo
 import { ask } from '@tauri-apps/plugin-dialog';
 import { isMacOS } from "../../utils/platform";
 import FileProviderSetup from "../../common/FileProviderSetup";
+import { ChooseFoldersDialog, SyncFolderDialog } from "./FolderDialogs";
 import { useWindowFocus } from "../../hooks/useWindowFocus";
 
 interface DriveInfoResponse {
@@ -54,6 +60,8 @@ interface DriveInfoResponse {
     used: number;
     label: string;
   };
+  virtual_files: boolean;
+  max_downloads: number;
 }
 
 export default function DrivesSection() {
@@ -69,6 +77,8 @@ export default function DrivesSection() {
   const [setupDriveId, setSetupDriveId] = useState<string | null>(null);
   const [syncingDrive, setSyncingDrive] = useState<string | null>(null);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [choosingFolders, setChoosingFolders] = useState<DriveInfo | null>(null);
+  const [addingFolder, setAddingFolder] = useState<DriveInfo | null>(null);
 
   const fetchDrives = useCallback(async () => {
     if (isFetchingRef.current) return;
@@ -96,6 +106,12 @@ export default function DrivesSection() {
     fetchDrives();
   }, [fetchDrives]);
   useWindowFocus(fetchDrives, setActionError, isMacOS);
+  // Its drive can be plugged in or out at any time
+  useEffect(() => {
+    if (isMacOS) return;
+    const timer = setInterval(fetchDrives, 3000);
+    return () => clearInterval(timer);
+  }, [fetchDrives]);
   const handleProviderReady = useCallback(() => {
     setSetupDriveId(null);
     fetchDrives();
@@ -177,6 +193,33 @@ export default function DrivesSection() {
     }
   };
 
+  const handleVirtualFiles = async (drive: DriveInfo, enabled: boolean) => {
+    if (!enabled) {
+      const confirmed = await ask(t("settings.virtualFilesDisableConfirm", { name: drive.name }), {
+        title: t("settings.virtualFiles"),
+        kind: "warning",
+      });
+      if (!confirmed) return;
+    }
+    try {
+      await invoke("set_virtual_files", { driveId: drive.id, enabled });
+      await fetchDrives();
+    } catch (error) {
+      console.error("Failed to set virtual files:", error);
+      setActionError(String(error));
+    }
+  };
+
+  const handleMaxDownloads = async (drive: DriveInfo, count: number) => {
+    try {
+      await invoke("set_max_downloads", { driveId: drive.id, count });
+      await fetchDrives();
+    } catch (error) {
+      console.error("Failed to set downloads at once:", error);
+      setActionError(String(error));
+    }
+  };
+
   const handleEditIgnorePatterns = async (driveId: string) => {
     try {
       const patterns = await invoke<string[]>("get_ignore_patterns", { driveId });
@@ -225,6 +268,7 @@ export default function DrivesSection() {
       case "needs_enablement":
         return "#ff9800"; // orange
       case "credential_expired":
+      case "disconnected":
       case "unavailable":
         return "#f44336"; // red
       default:
@@ -245,6 +289,8 @@ export default function DrivesSection() {
         return t("settings.driveStatus.eventPushLost");
       case "credential_expired":
         return t("settings.driveStatus.credentialExpired");
+      case "disconnected":
+        return t("settings.driveStatus.disconnected");
       case "system_managed":
         return t("macOS.systemManaged");
       case "unavailable":
@@ -411,6 +457,10 @@ export default function DrivesSection() {
                       </Box>
                     </Tooltip>
 
+                    {drive.status === "disconnected" && (
+                      <Alert severity="warning" sx={{ mb: 1 }}>{t("settings.disconnectedDescription")}</Alert>
+                    )}
+
                     {/* Storage Usage */}
                     {drive.capacity && (
                       <Box sx={{ mb: 1 }}>
@@ -440,6 +490,42 @@ export default function DrivesSection() {
                       </Box>
                     )}
 
+                    {/* Virtual Files */}
+                    <Box sx={{ display: "flex", alignItems: "center", gap: 2 }}>
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <Typography variant="body2">{t("settings.virtualFiles")}</Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          {t("settings.virtualFilesDescription")}
+                        </Typography>
+                      </Box>
+                      <Switch
+                        checked={drive.virtual_files}
+                        disabled={drive.status === "disconnected"}
+                        onChange={(e) => handleVirtualFiles(drive, e.target.checked)}
+                        slotProps={{ input: { "aria-label": t("settings.virtualFiles") } }}
+                      />
+                    </Box>
+
+                    {/* Downloads at once */}
+                    <Box sx={{ display: "flex", alignItems: "center", gap: 2, mt: 1 }}>
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <Typography variant="body2">{t("settings.maxDownloads")}</Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          {t("settings.maxDownloadsDescription")}
+                        </Typography>
+                      </Box>
+                      <Select
+                        size="small"
+                        value={drive.max_downloads}
+                        disabled={drive.status === "disconnected"}
+                        onChange={(e) => handleMaxDownloads(drive, Number(e.target.value))}
+                        inputProps={{ "aria-label": t("settings.maxDownloads") }}
+                      >
+                        {[1, 2, 4, 8, 16].map((count) => (
+                          <MenuItem key={count} value={count}>{count}</MenuItem>
+                        ))}
+                      </Select>
+                    </Box>
                   </Box>
                 </Box>
 
@@ -450,7 +536,7 @@ export default function DrivesSection() {
                     display: "flex",
                     alignItems: "center",
                     gap: 1,
-                    flexWrap: isMacOS ? "wrap" : "nowrap",
+                    flexWrap: "wrap",
                   }}
                 >
                   {isMacOS && drive.status === "system_managed" && (
@@ -475,13 +561,35 @@ export default function DrivesSection() {
                     </SecondaryButton>
                   )}
 
-                  {!isMacOS && <SecondaryButton
+                  {!isMacOS && (
+                    <>
+                      <SecondaryButton
+                        size="small"
+                        startIcon={<ChecklistRounded />}
+                        disabled={drive.status === "disconnected"}
+                        onClick={() => setChoosingFolders(drive)}
+                      >
+                        {t("settings.chooseFolders")}
+                      </SecondaryButton>
+                      <SecondaryButton
+                        size="small"
+                        startIcon={<CreateNewFolderOutlined />}
+                        disabled={drive.status === "disconnected"}
+                        onClick={() => setAddingFolder(drive)}
+                      >
+                        {t("settings.syncAnotherFolder")}
+                      </SecondaryButton>
+                    </>
+                  )}
+
+                  <SecondaryButton
                     size="small"
                     startIcon={<FilterListRounded />}
+                    disabled={drive.status === "disconnected"}
                     onClick={() => handleEditIgnorePatterns(drive.id)}
                   >
                     {t("settings.ignorePatterns")}
-                  </SecondaryButton>}
+                  </SecondaryButton>
 
                   <Box sx={{ flex: 1 }} />
 
@@ -508,6 +616,20 @@ export default function DrivesSection() {
         {t("popup.newDrive")}
       </SecondaryButton>
 
+      {choosingFolders && (
+        <ChooseFoldersDialog drive={choosingFolders} onClose={() => setChoosingFolders(null)} />
+      )}
+      {addingFolder && (
+        <SyncFolderDialog
+          drive={addingFolder}
+          onClose={() => setAddingFolder(null)}
+          onAdded={() => {
+            setAddingFolder(null);
+            fetchDrives();
+          }}
+        />
+      )}
+
       <Dialog
         open={setupDriveId !== null}
         onClose={() => setSetupDriveId(null)}
@@ -533,6 +655,7 @@ export default function DrivesSection() {
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
             {t("settings.ignorePatternsDescription")}
+            {isMacOS && <> {t("macOS.ignorePatternsNote")}</>}
           </Typography>
           {patternsError && (
             <Alert severity="error" sx={{ mb: 2 }}>

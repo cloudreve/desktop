@@ -46,7 +46,9 @@
     "syncingStatus": "Synchronisation de {{count}} fichier(s)...",
     "upToDate": "Vos fichiers sont à jour.",
     "waiting": "En attente...",
-    "processing": "Traitement..."
+    "processing": "Traitement...",
+    "deleted": "Supprimé",
+    "removedFromCloud": "Supprimé de Cloudreve, conservé sur cet appareil"
   },
   "settings": {
     "title": "Paramètres",
@@ -83,15 +85,30 @@
     "reauthorize": "Réautoriser",
     "deleteDrive": "Supprimer",
     "deleteDriveConfirm": "Êtes-vous sûr de vouloir supprimer « {{name}} » ?",
+    "virtualFiles": "Fichiers virtuels",
+    "virtualFilesDescription": "Les fichiers sont téléchargés à l'ouverture. Désactivez pour tout conserver sur cet appareil.",
+    "maxDownloads": "Téléchargements simultanés",
+    "maxDownloadsDescription": "Nombre de fichiers téléchargés en même temps. Une valeur élevée est souvent plus rapide, mais sollicite davantage le serveur et la connexion.",
+    "virtualFilesDisableConfirm": "Désactiver les fichiers virtuels pour « {{name}} » ? Tout le lecteur sera téléchargé sur cet appareil et les modifications seront téléchargées automatiquement. Vérifiez que vous disposez d'assez d'espace disque.",
+    "chooseFolders": "Choisir les dossiers",
+    "chooseFoldersDescription": "Les dossiers décochés restent dans le cloud et sont supprimés de ce PC. Les nouveaux dossiers sont synchronisés tant que vous ne les décochez pas.",
+    "syncAnotherFolder": "Synchroniser un autre dossier",
+    "syncAnotherFolderDescription": "Choisissez un dossier du cloud et son emplacement sur ce PC. Les disques externes au format NTFS fonctionnent aussi.",
+    "cloudFolder": "Dossier du cloud",
+    "allFiles": "Tous les fichiers",
+    "noFolders": "Aucun dossier",
+    "startSync": "Démarrer la synchronisation",
+    "disconnectedDescription": "Le dossier est introuvable sur ce PC. S'il se trouve sur un disque externe, branchez-le et la synchronisation reprendra d'elle-même.",
     "ignorePatterns": "Filtres d'exclusion",
     "ignorePatternsTitle": "Modifier les filtres d'exclusion",
-    "ignorePatternsDescription": "Saisissez des motifs de type gitignore, un par ligne. Les fichiers correspondants ne seront pas synchronisés.",
+    "ignorePatternsDescription": "Saisissez des motifs de type gitignore, un par ligne. Les fichiers correspondants ne seront pas synchronisés. Vous pouvez aussi placer un fichier .ignore ou .cloudreveignore dans un dossier pour y appliquer des règles. Son ajout supprime les fichiers correspondants de Cloudreve et les conserve sur cet appareil. Un fichier vide ignore tout le dossier.",
     "ignorePatternsPlaceholder": "*.log\nnode_modules\n*.tmp",
     "ignorePatternsError": "Motifs invalides : {{message}}",
     "save": "Enregistrer",
     "cancel": "Annuler",
     "driveStatus": {
       "active": "Actif",
+      "disconnected": "Dossier introuvable",
       "eventPushLost": "Perte du push d'événements en temps réel",
       "credentialExpired": "Identifiants expirés"
     }

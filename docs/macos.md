@@ -110,10 +110,15 @@ If shipping a `.zip` instead of a `.dmg`, submit the `.zip` to `notarytool`, run
 | Area | macOS (File Provider) | Windows (CFAPI) |
 |---|---|---|
 | Local folder path | OS-managed under `~/Library/CloudStorage/` | User-chosen local directory |
-| File manager UI | Finder sidebar, badges (shared / no access / conflict), scoped sync & View online actions, native Remove Download | Explorer navigation pane, custom thumbnails, context menus |
+| File manager UI | Finder sidebar, badges (shared / no access / conflict), cloud thumbnails, scoped sync & View online actions, native Remove Download | Explorer navigation pane, custom thumbnails, context menus |
 | Menu bar / Tray | Accessory app (`LSUIElement`), monochrome template icon, native `NSPopover` | Colored tray icon and borderless popup |
 | Conflict resolution | Saves local backup + Finder badge + notification + Conflicts window (`Keep remote` / `Use local` / `Keep both`) | Conflict copy file + Windows toast |
-| Ignore patterns | Not exposed (File Provider owns local change filtering) | Supported per drive |
+| Ignore files | `.ignore` / `.cloudreveignore` per folder; macOS downloads what they match, then the cloud copy is deleted. After typing rules into a blank file, run **Sync entire drive** if the editor saves in place | Same, applied by the app |
+| Ignore patterns in Settings | Supported per drive, for new files only: files already in the cloud keep syncing | Supported per drive; matching files stop syncing |
+| Storage bar | In Settings | In Settings and in Explorer |
+| Downloads at once | 1 to 16 per drive, 8 by default | Same |
+| Turning off virtual files | Supported per drive; macOS keeps everything downloaded | Supported per drive |
+| Choosing folders, syncing a second folder, external drives | Not implemented. macOS picks the path itself, but from macOS 15 a drive can be put on an encrypted APFS disk | Supported per drive |
 | Drive scope | Personal drive (`cloudreve://my/...`) | Personal drive |
 
 ## Verification

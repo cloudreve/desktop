@@ -20,11 +20,12 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct TaskQueueConfig {
     pub max_concurrent: usize,
+    pub max_downloads: usize,
 }
 
 impl Default for TaskQueueConfig {
     fn default() -> Self {
-        Self { max_concurrent: 2 }
+        Self { max_concurrent: 2, max_downloads: 8 }
     }
 }
 
@@ -36,6 +37,8 @@ pub struct TaskQueue {
     pub remote_base: String,
     config: TaskQueueConfig,
     semaphore: Arc<Semaphore>,
+    downloads: Arc<Semaphore>,
+    max_downloads: AtomicUsize,
     command_tx: UnboundedSender<QueueCommand>,
     dispatcher_handle: Mutex<Option<JoinHandle<()>>>,
     inflight: AtomicUsize,
@@ -59,7 +62,8 @@ impl TaskQueue {
     ) -> Arc<Self> {
         let drive_id = drive_id.into();
         let max_concurrent = config.max_concurrent.max(1);
-        let sanitized_config = TaskQueueConfig { max_concurrent };
+        let max_downloads = config.max_downloads.max(1);
+        let sanitized_config = TaskQueueConfig { max_concurrent, max_downloads };
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let queue = Arc::new(Self {
@@ -70,6 +74,8 @@ impl TaskQueue {
             remote_base,
             config: sanitized_config,
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            downloads: Arc::new(Semaphore::new(max_downloads)),
+            max_downloads: AtomicUsize::new(max_downloads),
             command_tx,
             dispatcher_handle: Mutex::new(None),
             inflight: AtomicUsize::new(0),
@@ -82,15 +88,23 @@ impl TaskQueue {
         });
 
         queue.spawn_dispatcher(command_rx).await;
-        if let Err(err) = queue.resume_incomplete_tasks().await {
-            warn!(
-                target: "tasks::queue",
-                drive = %queue.drive_id,
-                error = %err,
-                "Failed to resume pending tasks from inventory"
-            );
-        }
         queue
+    }
+
+    /// Applies to the queued downloads. A lower limit waits for running ones to finish.
+    pub fn set_max_downloads(&self, count: usize) {
+        let count = count.max(1);
+        let previous = self.max_downloads.swap(count, Ordering::SeqCst);
+        if count > previous {
+            self.downloads.add_permits(count - previous);
+        } else if count < previous {
+            let downloads = self.downloads.clone();
+            tokio::spawn(async move {
+                if let Ok(permits) = downloads.acquire_many_owned((previous - count) as u32).await {
+                    permits.forget();
+                }
+            });
+        }
     }
 
     pub fn max_concurrent(&self) -> usize {
@@ -318,7 +332,11 @@ impl TaskQueue {
     }
 
     async fn launch_task(self: &Arc<Self>, task: QueuedTask) {
-        let permit = match self.semaphore.clone().acquire_owned().await {
+        let semaphore = match task.payload.kind {
+            TaskKind::Upload => &self.semaphore,
+            TaskKind::Download => &self.downloads,
+        };
+        let permit = match semaphore.clone().acquire_owned().await {
             Ok(permit) => permit,
             Err(err) => {
                 error!(
@@ -396,6 +414,9 @@ impl TaskQueue {
             }
             _ => {}
         }
+        if self.is_interrupted() {
+            return;
+        }
 
         if let Err(err) = self.inventory.update_task(
             &task.task_id,
@@ -420,7 +441,23 @@ impl TaskQueue {
 
         self.register_progress_entry(&task).await;
 
-        match self.run_placeholder_task(&task).await {
+        let result = self.run_placeholder_task(&task).await;
+        if self.is_interrupted() {
+            // Neither done nor failed: it continues once the drive is started again
+            if let Err(err) = self.inventory.update_task(
+                &task.task_id,
+                TaskUpdate {
+                    status: Some(TaskStatus::Pending),
+                    ..Default::default()
+                },
+            ) {
+                warn!(target: "tasks::queue", drive = %self.drive_id, task_id = %task.task_id, error = %err, "Failed to postpone task");
+            }
+            self.cleanup_task_entry(&task.task_id).await;
+            return;
+        }
+
+        match result {
             Ok(TaskRunState::Completed) => {
                 if let Err(err) = self.inventory.update_task(
                     &task.task_id,
@@ -487,6 +524,10 @@ impl TaskQueue {
         }
 
         self.cleanup_task_entry(&task.task_id).await;
+    }
+
+    fn is_interrupted(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst) || !self.sync_path.is_dir()
     }
 
     async fn run_placeholder_task(&self, task: &QueuedTask) -> Result<TaskRunState> {
@@ -591,7 +632,9 @@ impl TaskQueue {
         self.task_paths.remove(task_id);
     }
 
-    async fn resume_incomplete_tasks(self: &Arc<Self>) -> Result<()> {
+    /// Continues what the last run of the app left unfinished. Call it once the drive is connected
+    /// to Windows, because downloads fail before that.
+    pub async fn resume_incomplete_tasks(self: &Arc<Self>) -> Result<()> {
         let records = self.inventory.list_tasks(
             Some(&self.drive_id),
             Some(&[TaskStatus::Pending, TaskStatus::Running]),

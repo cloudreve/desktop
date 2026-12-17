@@ -398,11 +398,12 @@ private func perform(_ request: [String: Any]) throws -> Any {
             }
         }
         return true
-    case "retry_network":
+    case "retry_network", "retry_excluded":
         guard let id = request["id"] as? String else { throw CocoaError(.coderValueNotFound) }
         let manager = try domainManager(id)
         return try waitFor { done in
-            manager.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { error in
+            let code: NSFileProviderError.Code = request["kind"] as? String == "retry_excluded" ? .excludedFromSync : .serverUnreachable
+            manager.signalErrorResolved(NSFileProviderError(code)) { error in
                 if let error = error { done(.failure(error)) } else { done(.success(true)) }
             }
         } as Bool

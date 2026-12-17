@@ -8,7 +8,10 @@ use crate::{
     },
     drive::{
         commands::MountCommand,
-        sync::{cloud_file_to_metadata_entry, cloud_file_to_placeholder, is_symbolic_link},
+        ignore::is_ignore_file,
+        sync::{
+            SyncMode, cloud_file_to_metadata_entry, cloud_file_to_placeholder, is_symbolic_link,
+        },
     },
     inventory::{InventoryDb, MetadataEntry},
 };
@@ -154,6 +157,23 @@ impl SyncFilter for CallbackHandler {
                     .collect::<Vec<MetadataEntry>>();
                 if let Err(e) = self.inventory.batch_insert(&entries) {
                     tracing::error!(target: "drive::mounts", id = %self.id, error = ?e, "Failed to insert placeholders into inventory");
+                }
+
+                // Download ignore files right away, so their rules apply before anyone opens them
+                let ignore_files = files
+                    .files
+                    .iter()
+                    .map(|file| files.local_path.join(&file.name))
+                    .filter(|path| is_ignore_file(path))
+                    .collect::<Vec<_>>();
+                if !ignore_files.is_empty() {
+                    if let Err(e) = self.command_tx.send(MountCommand::Sync {
+                        local_paths: ignore_files,
+                        mode: SyncMode::PathOnly,
+                        user_initiated: false,
+                    }) {
+                        tracing::error!(target: "drive::mounts", id = %self.id, error = %e, "Failed to send Sync command for ignore files");
+                    }
                 }
                 return Ok(());
             }

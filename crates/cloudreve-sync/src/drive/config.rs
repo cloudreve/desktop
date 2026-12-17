@@ -19,8 +19,23 @@ pub struct DriveConfig {
     pub sync_root_id: Option<String>,
     #[serde(default)]
     pub ignore_patterns: Vec<String>,
+    #[serde(default)]
+    pub excluded_folders: Vec<String>,
+    #[serde(default)]
+    pub disable_virtual_files: bool,
+    #[serde(default)]
+    pub max_downloads: Option<usize>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl DriveConfig {
+    /// macOS never asks for more at once, see NSExtensionFileProviderDownloadPipelineDepth.
+    pub const DOWNLOADS_LIMIT: usize = 16;
+
+    pub fn max_downloads(&self) -> usize {
+        self.max_downloads.unwrap_or(8).clamp(1, Self::DOWNLOADS_LIMIT)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

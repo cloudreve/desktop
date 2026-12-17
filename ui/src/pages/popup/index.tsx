@@ -320,9 +320,9 @@ export default function Popup() {
         <Typography variant="caption" color="text.secondary">
           {error ? t("popup.statusUnavailable") : hasActiveTasks
             ? t("popup.syncingStatus", "Syncing {{count}} file(s)...", {
-                count: summary?.active_tasks.length ?? 0,
+                count: summary?.active_count ?? 0,
               })
-            : isMacOS ? t("macOS.activity.uploadIdle") : t("popup.upToDate", "Your files are up to date")}
+            : isMacOS ? t("macOS.activity.idle") : t("popup.upToDate", "Your files are up to date")}
         </Typography>
       </Box>
     </Box>

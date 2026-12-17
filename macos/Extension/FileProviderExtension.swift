@@ -4,18 +4,25 @@ import Foundation
 import OSLog
 import UniformTypeIdentifiers
 
-final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, NSFileProviderCustomAction {
+final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, NSFileProviderCustomAction,
+                                   NSFileProviderThumbnailing {
     private let backend: Backend
     private let manager: NSFileProviderManager?
     private let logger = Logger(subsystem: "cloudreve.desktop.fileprovider", category: "extension")
+    private let ignoreQueue = DispatchQueue(label: "org.cloudreve.file-provider.ignore", qos: .utility)
+    private var ignoreCheck: DispatchWorkItem?
+    private var recheckExcluded = false
 
     required init(domain: NSFileProviderDomain) {
         backend = Backend(domain: domain)
         manager = NSFileProviderManager(for: domain)
         super.init()
+        // Finishes what a previous run of this process was still excluding
+        applyIgnoreFiles(recheck: false, after: 5)
     }
 
     func invalidate() {
+        ignoreQueue.async { self.ignoreCheck?.cancel() }
         backend.invalidate()
     }
 
@@ -75,6 +82,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         if let error = error { finish(error); return }
                         guard !progress.isCancelled else { finish(CocoaError(.userCancelled)); return }
                         if value.domainWide {
+                            self.applyIgnoreFiles()
                             manager.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { finish($0) }
                         } else {
                             self.scheduleRetries(value.retryIds, manager: manager, progress: progress, completion: finish)
@@ -115,14 +123,81 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         return progress
     }
 
-    private func scheduleRetries(_ ids: [String], manager: NSFileProviderManager,
+    /// Asks macOS to hand us what an ignore file now excludes, and to offer again what is excluded.
+    /// shortcut: macOS does not report edits inside an excluded folder, so a rule typed into a blank
+    /// ignore file counts after the next sync. Watch those files from the app if that is too slow.
+    /// No `recheck` for an ignore file that is itself excluded: it would be offered again, forever.
+    private func applyIgnoreFiles(recheck: Bool = true, after delay: TimeInterval = 0) {
+        ignoreQueue.async {
+            self.recheckExcluded = self.recheckExcluded || recheck
+            self.scheduleIgnoreCheck(after: delay, nextDelay: 2)
+        }
+    }
+
+    private func scheduleIgnoreCheck(after delay: TimeInterval, nextDelay: TimeInterval) {
+        ignoreCheck?.cancel()
+        let check = DispatchWorkItem { self.excludeIgnoredItems(nextDelay: nextDelay) }
+        ignoreCheck = check
+        ignoreQueue.asyncAfter(deadline: .now() + delay, execute: check)
+    }
+
+    private func excludeIgnoredItems(nextDelay: TimeInterval) {
+        let current = ignoreCheck
+        backend.perform(["kind": "ignored_items"]) { [weak self] (result: Result<ManualSyncResult, Error>) in
+            guard let self = self, case .success(let value) = result, let manager = self.manager else { return }
+            // macOS forgets the items that it is still excluding when it is told to offer them
+            // again, so wait until all of them left the cloud. After 8 minutes something else is wrong.
+            if !value.retryIds.isEmpty && nextDelay < 300 {
+                self.scheduleRetries(value.retryIds, of: .contentModificationDate, manager: manager, progress: Progress()) { error in
+                    if let error = error {
+                        self.logger.error("Cannot apply ignore files: \(error.localizedDescription, privacy: .private)")
+                    }
+                    self.ignoreQueue.async {
+                        // A newer check must not wait for the retry of this one
+                        guard self.ignoreCheck === current else { return }
+                        self.scheduleIgnoreCheck(after: nextDelay, nextDelay: nextDelay * 2)
+                    }
+                }
+                return
+            }
+            self.ignoreQueue.async {
+                guard self.recheckExcluded, self.ignoreCheck === current else { return }
+                self.recheckExcluded = false
+                manager.signalErrorResolved(NSFileProviderError(.excludedFromSync)) { error in
+                    if let error = error {
+                        self.logger.error("Cannot re-check excluded items: \(error.localizedDescription, privacy: .private)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// macOS can take minutes to download a new ignore file by itself.
+    private func downloadIgnoreFiles(_ items: [RemoteItem]) {
+        let files = items.filter { !$0.folder && isIgnoreFile($0.name) }
+        guard !files.isEmpty else { return }
+        // shortcut: macOS does not say when the file is in place, so wait a little.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+            for file in files { self.requestDownload(of: providerIdentifier(file.id)) }
+        }
+    }
+
+    private func requestDownload(of item: NSFileProviderItemIdentifier) {
+        manager?.requestDownloadForItem(withIdentifier: item, requestedRange: NSRange(location: NSNotFound, length: 0)) { error in
+            if let error = error {
+                self.logger.error("Cannot download an ignore file or ignored file: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+    }
+
+    private func scheduleRetries(_ ids: [String], of fields: NSFileProviderItemFields = [], manager: NSFileProviderManager,
                                  progress: Progress, completion: @escaping (Error?) -> Void) {
         func next(_ index: Int) {
             guard !progress.isCancelled else { completion(CocoaError(.userCancelled)); return }
             guard index < ids.count else { completion(nil); return }
             // Empty fields preserve native dirty fields without forcing a clean
             // file's contents to upload or a dataless file to download.
-            manager.requestModification(of: [], forItemWithIdentifier: providerIdentifier(ids[index]), options: []) { error in
+            manager.requestModification(of: fields, forItemWithIdentifier: providerIdentifier(ids[index]), options: []) { error in
                 if let error = error {
                     let value = error as NSError
                     guard value.domain == NSFileProviderErrorDomain && value.code == NSFileProviderError.noSuchItem.rawValue else {
@@ -147,7 +222,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
         if containerItemIdentifier == .trashContainer { throw CocoaError(.featureUnsupported) }
-        return Enumerator(backend: backend, container: containerItemIdentifier)
+        return Enumerator(backend: backend, container: containerItemIdentifier) { [weak self] in self?.downloadIgnoreFiles($0) }
     }
 
     func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
@@ -172,7 +247,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             }
             return backend.perform(operation) { (result: Result<RemoteItem, Error>) in
                 switch result {
-                case .success(let item): completionHandler(destination, ProviderItem(item), nil)
+                case .success(let item):
+                    completionHandler(destination, ProviderItem(item), nil)
+                    if item.ignoreChanged == true {
+                        // shortcut: macOS does not say when the file is in place, so wait a little.
+                        self.applyIgnoreFiles(recheck: isIgnoreFile(item.name), after: 3)
+                    }
                 case .failure(let error): completionHandler(nil, nil, error)
                 }
             }
@@ -180,6 +260,41 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             completionHandler(nil, nil, error)
             return Progress()
         }
+    }
+
+    func fetchThumbnails(for itemIdentifiers: [NSFileProviderItemIdentifier], requestedSize size: CGSize,
+                         perThumbnailCompletionHandler: @escaping (NSFileProviderItemIdentifier, Data?, Error?) -> Void,
+                         completionHandler: @escaping (Error?) -> Void) -> Progress {
+        let progress = Progress(totalUnitCount: Int64(itemIdentifiers.count))
+        let directory: URL
+        do {
+            guard let manager = manager else { throw NSFileProviderError(.providerNotFound) }
+            directory = try manager.temporaryDirectoryURL()
+        } catch {
+            completionHandler(error)
+            return progress
+        }
+        let group = DispatchGroup()
+        for identifier in itemIdentifiers {
+            group.enter()
+            let file = directory.appendingPathComponent(UUID().uuidString)
+            let request = backend.perform([
+                "kind": "thumbnail", "id": backendIdentifier(identifier), "destination": file.path,
+            ]) { (result: Result<EmptyResult, Error>) in
+                defer { group.leave() }
+                switch result {
+                case .success:
+                    perThumbnailCompletionHandler(identifier, try? Data(contentsOf: file), nil)
+                case .failure(let error): perThumbnailCompletionHandler(identifier, nil, error)
+                }
+                try? FileManager.default.removeItem(at: file)
+            }
+            progress.addChild(request, withPendingUnitCount: 1)
+        }
+        group.notify(queue: .global(qos: .userInitiated)) {
+            completionHandler(progress.isCancelled ? CocoaError(.userCancelled) : nil)
+        }
+        return progress
     }
 
     func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields,
@@ -203,9 +318,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let supported: NSFileProviderItemFields = [.filename, .parentItemIdentifier, .contents]
                 completionHandler(ProviderItem(item), fields.subtracting(supported), false, nil)
                 self.signalChanges()
+                if item.ignoreChanged == true { self.applyIgnoreFiles() }
             case .failure(let error):
                 completionHandler(nil, [], false, error)
                 self.signalChanges()
+                // A blank ignore file excludes itself together with its folder
+                if isIgnoreFile(itemTemplate.filename) { self.applyIgnoreFiles(recheck: false) }
             }
         }
     }
@@ -234,9 +352,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let supported: NSFileProviderItemFields = [.filename, .parentItemIdentifier, .contents]
                 completionHandler(ProviderItem(updated), changedFields.subtracting(supported), false, nil)
                 self.signalChanges()
+                if updated.ignoreChanged == true { self.applyIgnoreFiles() }
             case .failure(let error):
                 completionHandler(nil, [], false, error)
                 self.signalChanges()
+                if (error as NSError).domain == NSFileProviderErrorDomain,
+                   (error as NSError).code == NSFileProviderError.excludedFromSync.rawValue,
+                   item.contentType?.conforms(to: .directory) != true {
+                    // macOS downloads an excluded folder by itself, but not a single file
+                    self.requestDownload(of: item.itemIdentifier)
+                }
+                if isIgnoreFile(item.filename) { self.applyIgnoreFiles(recheck: false) }
             }
         }
     }
@@ -250,11 +376,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             "content_version": String(decoding: version.contentVersion, as: UTF8.self),
             "metadata_version": String(decoding: version.metadataVersion, as: UTF8.self),
             "recursive": options.contains(.recursive),
-        ]) { (result: Result<EmptyResult, Error>) in
+        ]) { (result: Result<DeleteResult, Error>) in
             switch result {
-            case .success:
+            case .success(let value):
                 completionHandler(nil)
                 self.signalChanges()
+                if value.ignoreChanged == true { self.applyIgnoreFiles() }
             case .failure(let error): completionHandler(error)
             }
         }

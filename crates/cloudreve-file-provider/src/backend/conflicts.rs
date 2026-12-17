@@ -11,7 +11,7 @@ impl Session {
         message: &str,
     ) -> Result<Value> {
         ensure!(!remote.folder, "Content conflict recovery only supports regular files");
-        remote.mark_conflict(None);
+        remote.mark(None, false);
         let metadata = tokio::fs::symlink_metadata(contents).await?;
         ensure!(
             metadata.is_file(),
@@ -62,7 +62,7 @@ impl Session {
         base_metadata: &str,
         contents: &Path,
     ) -> Result<Value> {
-        remote.mark_conflict(None);
+        remote.mark(None, false);
         if let Some(record) = self.state.conflicts.get(&remote.id).cloned() {
             let digest = content_digest(contents).await?;
             if let Some(resolved) = &record.resolved {
@@ -118,7 +118,7 @@ impl Session {
                             return Err(error);
                         }
                         remote = self.resolve(&remote.id).await?;
-                        remote.mark_conflict(None);
+                        remote.mark(None, false);
                     }
                     ConflictChoice::SaveAsNew => {
                         let name = conflict_copy_name(&remote.name, &record.id);

@@ -39,9 +39,11 @@ enum ProviderItemTests {
                         name: "item", uri: "cloudreve://my/item", folder: folder, size: 0,
                         created: "", modified: "", contentVersion: "v1", metadataVersion: "m1",
                         readable: !noAccess, writable: false, renameable: false, reparentable: false,
-                        deletable: false, creatable: false, shared: shared, noAccess: noAccess, conflictId: conflict ? "conflict-id" : nil
+                        deletable: false, creatable: false, shared: shared, noAccess: noAccess, conflictId: conflict ? "conflict-id" : nil,
+                        keepDownloaded: shared, ignoreChanged: nil
                     )
                     let item = ProviderItem(remote)
+                    assert(item.contentPolicy == (shared ? .downloadEagerlyAndKeepDownloaded : .inherited))
                     // Finder evaluates against its item dictionary, including this
                     // compatibility UTI string, not an unavailable macOS item property.
                     let fields: [String: Any] = [
@@ -105,6 +107,10 @@ enum ProviderItemTests {
             _ = try ManualSyncAction.file.operation(for: [.rootContainer])
             assertionFailure("File synchronization must not become a whole-drive operation")
         } catch {}
+        let next = EnumerationPage.data(anchor: "epoch:7", offset: 400, byDate: true)
+        assert(EnumerationPage(next) == EnumerationPage(anchor: "epoch:7", offset: 400, byDate: true))
+        assert(EnumerationPage(NSFileProviderPage(NSFileProviderPage.initialPageSortedByName as Data)) == EnumerationPage())
+        assert(EnumerationPage(NSFileProviderPage(Data("epoch:7|-1|name".utf8))) == nil)
         print("Finder decoration priority and single-selection action predicates passed")
     }
 }

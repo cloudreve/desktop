@@ -1,6 +1,9 @@
 #![allow(clippy::missing_safety_doc)]
 
-use std::sync::{Arc, Weak};
+use std::{
+    mem::ManuallyDrop,
+    sync::{Arc, Weak},
+};
 
 use windows::Win32::Storage::CloudFilters::{
     self, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
@@ -297,25 +300,6 @@ pub unsafe extern "system" fn notify_rename_completion<T: SyncFilter + 'static>(
 unsafe fn filter_from_info<T: SyncFilter + 'static>(
     info: *const CF_CALLBACK_INFO,
 ) -> Option<Arc<T>> { unsafe {
-    // get the original weak arc
-    let weak = Weak::from_raw((*info).CallbackContext as *mut T);
-    // attempt to upgrade it to a strong arc
-    match weak.upgrade() {
-        // if the memory exists then the filter hasn't been disconnected
-        Some(strong) => {
-            // forget the original weak arc for next use
-            let _ = Weak::into_raw(weak);
-            // return the strong arc
-            Some(strong)
-        }
-        // if the memory is freed then the filter is disconnected
-        None => {
-            // TODO: the weak arc should be freed on disconnect making this scenario
-            // relatively impossible. Although, if I free the weak arc and by some chance
-            // a callback is called, then it could be reading memory from a dangling pointer.
-            // I could either introduce some mega hack to free the memory after x seconds or
-            // suffer from a few bytes of memory leak..
-            None
-        }
-    }
+    // Only borrowed: more callbacks can come, even after the filter was freed
+    ManuallyDrop::new(Weak::from_raw((*info).CallbackContext as *mut T)).upgrade()
 }}

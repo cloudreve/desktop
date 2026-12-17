@@ -65,8 +65,9 @@ impl Mount {
             config.sync_path.clone()
         };
 
+        let mut caught_up = false;
         loop {
-            let result = s.listen_remote_events().await;
+            let result = s.listen_remote_events(&mut caught_up).await;
             match result {
                 ListenResult::ReconnectRequired => {
                     tracing::info!(target: "drive::remote_events", "Reconnect required, re-subscribing immediately");
@@ -108,7 +109,22 @@ impl Mount {
         }
     }
 
-    async fn listen_remote_events(&self) -> ListenResult {
+    /// Also finishes removing from the cloud what ignore files exclude.
+    async fn catch_up(&self, sync_path: &Path) {
+        // The app may have been closed while it was doing this
+        if let Err(e) = self.remove_excluded_folders(false).await {
+            tracing::error!(target: "drive::remote_events", error = ?e, "Failed to remove excluded folders");
+        }
+        let _ = self.command_tx.send(MountCommand::Sync {
+            local_paths: vec![sync_path.to_path_buf()],
+            mode: SyncMode::ApplyIgnoreFiles,
+            user_initiated: false,
+        });
+    }
+
+    /// `caught_up`: whether this run of the app did a full sync. The server only reports what changed
+    /// there, not what a previous run left unfinished or what changed here while the app was closed.
+    async fn listen_remote_events(&self, caught_up: &mut bool) -> ListenResult {
         let (remote_base, sync_path) = {
             let config = self.config.read().await;
             (config.remote_path.clone(), config.sync_path.clone())
@@ -131,15 +147,15 @@ impl Mount {
                     FileEvent::Resumed => {
                         self.set_event_push_subscribed(true).await;
                         tracing::debug!(target: "drive::remote_events", "Subscription resumed");
+                        if !std::mem::replace(caught_up, true) {
+                            self.catch_up(&sync_path).await;
+                        }
                     }
                     FileEvent::Subscribed => {
                         self.set_event_push_subscribed(true).await;
                         tracing::info!(target: "drive::remote_events", "New subscribtion, triggger full sync...");
-                        let _ = self.command_tx.send(MountCommand::Sync {
-                            local_paths: vec![sync_path.clone()],
-                            mode: SyncMode::FullHierarchy,
-                            user_initiated: false,
-                        });
+                        *caught_up = true;
+                        self.catch_up(&sync_path).await;
                     }
                     FileEvent::KeepAlive => {
                         tracing::trace!(target: "drive::remote_events", "Keep-alive");
@@ -213,6 +229,9 @@ impl Mount {
         let mut to_grouped_by_parent: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
 
         for event in events {
+            self.follow_renamed_folder(event.from.trim_matches('/'), event.to.trim_matches('/'))
+                .await;
+
             // Handle `from` path (like delete) - only if it exists locally
             let from_relative: PathBuf = event.from.trim_start_matches('/').split('/').collect();
             let local_from_path = sync_root.join(&from_relative);
@@ -381,7 +400,7 @@ impl Mount {
         Ok(())
     }
 
-    async fn sync_last_presented_parent(
+    pub(crate) async fn sync_last_presented_parent(
         &self,
         sync_root: PathBuf,
         initial_parent: PathBuf,

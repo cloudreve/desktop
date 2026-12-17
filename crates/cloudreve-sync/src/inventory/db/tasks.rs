@@ -151,6 +151,24 @@ impl InventoryDb {
         }
     }
 
+    /// Number of pending/running tasks, without the limit of [`Self::query_recent_tasks`].
+    pub fn count_active_tasks(&self, drive_id: Option<&str>) -> Result<i64> {
+        let mut conn = self.connection()?;
+        let mut query = task_queue_dsl::task_queue
+            .filter(
+                task_queue_dsl::status
+                    .eq_any([TaskStatus::Pending.as_str(), TaskStatus::Running.as_str()]),
+            )
+            .into_boxed();
+        if let Some(drive) = drive_id {
+            query = query.filter(task_queue_dsl::drive_id.eq(drive));
+        }
+        query
+            .count()
+            .get_result(&mut conn)
+            .context("Failed to count active tasks")
+    }
+
     /// Query recent tasks for status summary.
     /// Returns up to 25 pending/running tasks and up to 25 completed/failed/cancelled tasks,
     /// ordered by updated_at descending.
@@ -222,6 +240,32 @@ pub struct RecentTasks {
     pub active: Vec<TaskRecord>,
     /// Completed, failed, and cancelled tasks (up to 25)
     pub finished: Vec<TaskRecord>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_count_goes_past_the_listed_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = InventoryDb::with_path(dir.path().join("meta.db")).unwrap();
+        for (drive, status, amount) in [
+            ("a", TaskStatus::Pending, 30),
+            ("a", TaskStatus::Running, 2),
+            ("a", TaskStatus::Completed, 3),
+            ("b", TaskStatus::Pending, 1),
+        ] {
+            for i in 0..amount {
+                let path = format!("{drive}/{status:?}/{i}");
+                let task = NewTaskRecord::new(path.clone(), drive, "upload", path);
+                db.insert_task_if_not_exist(&task.with_status(status)).unwrap();
+            }
+        }
+        assert_eq!(db.query_recent_tasks(Some("a")).unwrap().active.len(), 25);
+        assert_eq!(db.count_active_tasks(Some("a")).unwrap(), 32);
+        assert_eq!(db.count_active_tasks(None).unwrap(), 33);
+    }
 }
 
 // =========================================================================

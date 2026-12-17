@@ -102,6 +102,17 @@ impl InventoryDb {
         row.map(FileMetadata::try_from).transpose()
     }
 
+    /// Everything known below a folder, parents before what is in them
+    pub fn paths_below(&self, path: &str) -> Result<Vec<String>> {
+        let mut conn = self.connection()?;
+        file_metadata_dsl::file_metadata
+            .filter(file_metadata_dsl::local_path.like(descendants(path)).escape('|'))
+            .order(file_metadata_dsl::local_path.asc())
+            .select(file_metadata_dsl::local_path)
+            .load(&mut conn)
+            .context("Failed to list inventory paths")
+    }
+
     /// Batch delete file metadata by local path
     pub fn batch_delete_by_path(&self, paths: Vec<&str>) -> Result<bool> {
         if paths.is_empty() {
@@ -120,10 +131,9 @@ impl InventoryDb {
                         )
                         .execute(tx_conn)? as i64;
 
-                        let prefix = format!("{}/%", path);
                         total += diesel::delete(
                             file_metadata_dsl::file_metadata
-                                .filter(file_metadata_dsl::local_path.like(&prefix)),
+                                .filter(file_metadata_dsl::local_path.like(descendants(path)).escape('|')),
                         )
                         .execute(tx_conn)? as i64;
                     }
@@ -168,7 +178,7 @@ impl InventoryDb {
         let mut conn = self.connection()?;
         let old_prefix = format!("{}{}", old_path, std::path::MAIN_SEPARATOR);
         let new_prefix = format!("{}{}", new_path, std::path::MAIN_SEPARATOR);
-        let descendant_like = format!("{}%", old_prefix);
+        let descendant_like = descendants(old_path);
 
         let total = (&mut *conn)
             .transaction::<usize, diesel::result::Error, _>(|tx_conn| {
@@ -182,7 +192,7 @@ impl InventoryDb {
                 let descendants = diesel::sql_query(
                     "UPDATE file_metadata \
                      SET local_path = ? || substr(local_path, length(?) + 1) \
-                     WHERE local_path LIKE ?",
+                     WHERE local_path LIKE ? ESCAPE '|'",
                 )
                 .bind::<Text, _>(&new_prefix)
                 .bind::<Text, _>(&old_prefix)
@@ -210,6 +220,53 @@ impl InventoryDb {
         .execute(&mut conn)
         .context("Failed to update conflict state")?;
         Ok(rows_affected > 0)
+    }
+}
+
+/// A LIKE pattern, escaped with `|`, for everything below a folder
+fn descendants(path: &str) -> String {
+    let escaped = path.replace('|', "||").replace('%', "|%").replace('_', "|_");
+    format!("{}{}%", escaped, std::path::MAIN_SEPARATOR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_batch_delete_removes_descendants_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = InventoryDb::with_path(dir.path().join("meta.db")).unwrap();
+        let path = |parts: &[&str]| parts.join(std::path::MAIN_SEPARATOR_STR);
+        for parts in [&["a_b"][..], &["a_b", "c", "d.txt"], &["a_bc"], &["axb", "d.txt"]] {
+            db.insert(&MetadataEntry::new(Uuid::new_v4(), path(parts), false))
+                .unwrap();
+        }
+
+        db.batch_delete_by_path(vec!["a_b"]).unwrap();
+
+        let exists = |parts: &[&str]| db.query_by_path(&path(parts)).unwrap().is_some();
+        assert!(!exists(&["a_b"]));
+        assert!(!exists(&["a_b", "c", "d.txt"]));
+        assert!(exists(&["a_bc"]));
+        assert!(exists(&["axb", "d.txt"]));
+    }
+
+    #[test]
+    fn test_renaming_moves_descendants_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = InventoryDb::with_path(dir.path().join("meta.db")).unwrap();
+        let path = |parts: &[&str]| parts.join(std::path::MAIN_SEPARATOR_STR);
+        for parts in [&["a_b"][..], &["a_b", "c"], &["a_b", "c", "d.txt"], &["axb", "d.txt"]] {
+            db.insert(&MetadataEntry::new(Uuid::new_v4(), path(parts), false))
+                .unwrap();
+        }
+
+        db.rename_path("a_b", "new").unwrap();
+
+        assert_eq!(db.paths_below("new").unwrap(), [path(&["new", "c"]), path(&["new", "c", "d.txt"])]);
+        assert_eq!(db.paths_below("axb").unwrap(), [path(&["axb", "d.txt"])]);
+        assert!(db.paths_below("a_b").unwrap().is_empty());
     }
 }
 

@@ -12,6 +12,8 @@ pub enum SyncMode {
     PathAndFirstLayer,
     /// Sync the provided path entries and every descendant.
     FullHierarchy,
+    /// Same as `FullHierarchy`, and also remove what ignore files exclude from the cloud.
+    ApplyIgnoreFiles,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -24,8 +26,10 @@ pub struct DriveState {
 pub struct StatusSummary {
     /// All configured drives (unfiltered)
     pub drives: Vec<DriveConfig>,
-    /// Active tasks (pending/running) with optional live progress info
+    /// The latest active tasks (pending/running) with optional live progress info
     pub active_tasks: Vec<TaskWithProgress>,
+    /// Number of all active tasks, including those not in `active_tasks`
+    pub active_count: i64,
     /// Recently finished tasks (completed/failed/cancelled)
     pub finished_tasks: Vec<TaskRecord>,
 }
@@ -49,6 +53,27 @@ pub struct CapacitySummary {
     pub used: i64,
     /// Formatted label for display (e.g., "152.1 MB / 1.0 GB (14.9%)")
     pub label: String,
+}
+
+/// Capacity summary from the server's numbers
+impl From<cloudreve_api::models::user::Capacity> for CapacitySummary {
+    fn from(capacity: cloudreve_api::models::user::Capacity) -> Self {
+        let percentage = if capacity.total > 0 {
+            (capacity.used as f64 / capacity.total as f64) * 100.0
+        } else {
+            0.0
+        };
+        Self {
+            total: capacity.total,
+            used: capacity.used,
+            label: format!(
+                "{} / {} ({:.1}%)",
+                format_bytes(capacity.used),
+                format_bytes(capacity.total),
+                percentage
+            ),
+        }
+    }
 }
 
 /// Sync status for UI display
@@ -108,6 +133,10 @@ pub struct DriveInfo {
     pub status: DriveInfoStatus,
     /// Capacity summary (None if not available)
     pub capacity: Option<CapacitySummary>,
+    /// Whether files are downloaded only when opened
+    pub virtual_files: bool,
+    /// How many files are downloaded at once
+    pub max_downloads: usize,
 }
 
 /// Drive status for the settings UI
@@ -120,6 +149,9 @@ pub enum DriveInfoStatus {
     EventPushLost,
     /// Credentials have expired
     CredentialExpired,
+    /// The sync folder is missing, for example because its external drive is unplugged
+    #[cfg(windows)]
+    Disconnected,
     #[cfg(target_os = "macos")]
     SystemManaged,
     #[cfg(target_os = "macos")]

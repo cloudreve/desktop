@@ -69,6 +69,7 @@ pub struct FolderSummary {
 pub struct ExtendedInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_policy: Option<StoragePolicy>,
+    #[serde(default)]
     pub storage_policy_inherited: bool,
     pub storage_used: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,6 +255,7 @@ pub struct FileThumbResponse {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
+    #[serde(default)]
     pub obfuscated: bool,
 }
 
@@ -568,4 +570,28 @@ pub enum FileEvent {
     ReconnectRequired,
     /// Batch of file events with data
     Event(Vec<FileEventData>),
+}
+
+/// Response parsing tests
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_info_of_the_community_edition_is_accepted() {
+        let file: FileResponse = serde_json::from_str(
+            r#"{"type":1,"id":"a","name":"Pictures","created_at":"2026-12-17T00:00:00Z",
+            "updated_at":"2026-12-17T00:00:00Z","size":0,"metadata":null,
+            "path":"cloudreve://my/Pictures","owned":true,"extended_info":{"storage_used":0}}"#,
+        )
+        .unwrap();
+        assert!(!file.extended_info.unwrap().storage_policy_inherited);
+    }
+
+    #[test]
+    fn thumbnail_url_of_the_community_edition_is_accepted() {
+        let thumb: FileThumbResponse =
+            serde_json::from_str(r#"{"url":"http://server/thumb","expires":null}"#).unwrap();
+        assert!(!thumb.obfuscated);
+    }
 }

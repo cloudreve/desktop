@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "macos")]
 mod events;
+mod ignore_files;
 mod lazy_directories;
 mod mutations;
 mod shell;
@@ -569,6 +570,111 @@ async fn short_download_is_not_published_and_url_is_version_pinned() {
 }
 
 #[tokio::test]
+async fn downloads_do_not_lock_the_drive_and_return_its_current_name() {
+    let server = Server::new().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let store = store(temporary.path(), &server.origin);
+    let domain = store.config().unwrap().id;
+    server.reply("/api/v4/file/info", file("root", "work", true));
+    server.reply("/api/v4/file/info", file("a", "a.txt", false));
+    server.reply(
+        "/api/v4/file/url",
+        json!({"urls": [{"url": format!("{}/content", server.origin)}], "expires": ""}),
+    );
+    let root = temporary.path().to_owned();
+    server.state.replies.lock().unwrap().push_back(Reply {
+        path: "/content",
+        body: Value::Null,
+        raw: Some(b"abcd".to_vec()),
+        // Waits forever if the drive is still locked
+        action: Some(Box::new(move || {
+            let store = DomainStore::open(&root, &domain, &CancellationToken::new()).unwrap();
+            seed(&store, &file("a", "renamed.txt", false));
+        })),
+    });
+    let destination = temporary.path().join("download");
+    let operation = Operation::Fetch { id: "0:a".into(), version: None, destination: destination.clone() };
+    let item = execute(store, operation, Arc::default()).await.unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"abcd");
+    assert_eq!(item["name"], "renamed.txt");
+    server.done();
+}
+
+#[tokio::test]
+async fn known_files_are_checked_without_locking_the_drive_and_changed_ones_resolved() {
+    for changed in [false, true] {
+        let server = Server::new().await;
+        let temporary = tempfile::tempdir().unwrap();
+        let store = store(temporary.path(), &server.origin);
+        let domain = store.config().unwrap().id;
+        let known = file("a", "a.txt", false);
+        seed(&store, &known);
+        let mut remote = known.clone();
+        if changed { remote.primary_entity = Some("v2".into()); }
+        let root = temporary.path().to_owned();
+        server.state.replies.lock().unwrap().push_back(Reply {
+            path: "/api/v4/file/info",
+            body: json!({"code": 0, "msg": "", "data": remote}),
+            raw: None,
+            // Waits forever if the drive is still locked
+            action: Some(Box::new(move || {
+                drop(DomainStore::open(&root, &domain, &CancellationToken::new()).unwrap());
+            })),
+        });
+        if changed { server.resolve(&remote, &[]); }
+        server.reply(
+            "/api/v4/file/url",
+            json!({"urls": [{"url": format!("{}/content", server.origin)}], "expires": ""}),
+        );
+        server.state.replies.lock().unwrap().push_back(Reply {
+            path: "/content", body: Value::Null, raw: Some(b"abcd".to_vec()), action: None,
+        });
+        let destination = temporary.path().join("download");
+        let operation = Operation::Fetch { id: "0:a".into(), version: None, destination: destination.clone() };
+        let item = execute(store, operation, Arc::default()).await.unwrap();
+        let version = if changed { "v2" } else { "v1" };
+        assert_eq!(item["content_version"], version);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"abcd");
+        let requests = server.done();
+        assert_eq!(requests[requests.len() - 2].body["entity"], version);
+    }
+}
+
+#[tokio::test]
+async fn previews_do_not_lock_the_drive_and_can_be_missing() {
+    let server = Server::new().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let store = store(temporary.path(), &server.origin);
+    seed(&store, &file("a", "a.jpg", false));
+    let domain = store.config().unwrap().id;
+    let destination = temporary.path().join("preview");
+    let operation = || Operation::Thumbnail { id: "0:a".into(), destination: destination.clone() };
+
+    server.error("/api/v4/file/thumb", 40071);
+    execute(store, operation(), Arc::default()).await.unwrap();
+    assert!(!destination.exists());
+
+    let open = {
+        let (root, domain) = (temporary.path().to_owned(), domain.clone());
+        move || DomainStore::open(&root, &domain, &CancellationToken::new()).unwrap()
+    };
+    let store = open();
+    server.state.replies.lock().unwrap().extend([
+        Reply {
+            path: "/api/v4/file/thumb",
+            body: json!({"code": 0, "msg": "", "data": {"url": format!("{}/thumb", server.origin)}}),
+            raw: None,
+            // Waits forever if the drive is still locked
+            action: Some(Box::new(move || drop(open()))),
+        },
+        Reply { path: "/thumb", body: Value::Null, raw: Some(b"image".to_vec()), action: None },
+    ]);
+    execute(store, operation(), Arc::default()).await.unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"image");
+    assert_eq!(server.done()[1].query["uri"], "cloudreve://my/work/a.jpg");
+}
+
+#[tokio::test]
 async fn upload_uses_shared_uploader_with_server_side_version_guard() {
     let server = Server::new().await;
     let temporary = tempfile::tempdir().unwrap();
@@ -828,7 +934,6 @@ async fn zero_byte_file_sends_an_upload_chunk_and_hydrates_without_entity_downlo
     .await
     .unwrap();
     assert_eq!(item["id"], "0:empty");
-    server.reply("/api/v4/file/info", file("root", "work", true));
     server.reply("/api/v4/file/info", empty);
     let store = DomainStore::open(temporary.path(), &id, &CancellationToken::new()).unwrap();
     let destination = temporary.path().join("empty-download");
@@ -845,7 +950,7 @@ async fn zero_byte_file_sends_an_upload_chunk_and_hydrates_without_entity_downlo
     .unwrap();
     assert_eq!(std::fs::read(destination).unwrap(), b"");
     let requests = server.done();
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 5);
     assert!(requests[2].bytes.is_empty());
 }
 
@@ -874,4 +979,48 @@ fn swift_abi_cancellation_returns_a_single_owned_error_response() {
         assert_eq!(value["error"]["code"], "cancelled");
         assert!(value.get("value").is_none());
     }
+}
+
+#[test]
+fn downloads_keep_to_the_limit_of_their_drive() {
+    use crate::backend::DownloadSlot;
+    let directory = tempfile::tempdir().unwrap();
+    let limit = |count| {
+        let config = DriveConfig { max_downloads: count, ..Default::default() };
+        std::fs::write(directory.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    };
+    let take = || DownloadSlot::take(directory.path());
+
+    limit(None);
+    let running: Vec<_> = std::iter::from_fn(take).take(20).collect();
+    assert_eq!(running.len(), 8);
+    limit(Some(1000));
+    let more: Vec<_> = std::iter::from_fn(take).take(20).collect();
+    assert_eq!(more.len(), 8);
+    limit(Some(1));
+    drop(more);
+    assert!(take().is_none());
+    drop(running);
+    assert!(take().is_some());
+}
+
+#[tokio::test]
+async fn used_storage_is_read_while_the_drive_is_busy() {
+    let server = Server::new().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let store = store(temporary.path(), &server.origin);
+    let mut config = store.config().unwrap();
+    let reading = crate::backend::capacity(temporary.path().into(), config.id.clone(), CancellationToken::new());
+    server.reply("/api/v4/user/capacity", json!({"total": 4i64 << 30, "used": 1i64 << 30}));
+    let capacity = reading.await.unwrap();
+    assert_eq!((capacity.used, capacity.total), (1i64 << 30, 4i64 << 30));
+    assert_eq!(capacity.label, "1.0 GB / 4.0 GB (25.0%)");
+
+    // Renewing the login needs the lock
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    config.credentials.access_expires = Some("2000-01-01T00:00:00Z".into());
+    store.save_config(&config).unwrap();
+    assert!(crate::backend::capacity(temporary.path().into(), config.id, cancelled).await.is_err());
+    server.done();
 }

@@ -122,7 +122,7 @@ async fn native_uuid_requests_publish_completed_transfer_history_through_the_rea
     let remote = file("a", "a.txt", false);
     seed(&store, &remote);
     drop(store);
-    server.resolve(&remote, &[]);
+    server.reply("/api/v4/file/info", &remote);
     server.reply(
         "/api/v4/file/url",
         json!({

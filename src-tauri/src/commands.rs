@@ -236,6 +236,14 @@ pub async fn add_drive(
     if config.drive_id.is_none() && is_root_drive(&config.local_path) {
         return Err(t!("localPathCannotBeRootDrive").to_string());
     }
+    #[cfg(windows)]
+    if config.drive_id.is_none() {
+        app_state
+            .drive_manager
+            .check_new_folder(config.local_path.as_ref())
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+    }
 
     // Convert relative expiry times (seconds) to absolute RFC3339 timestamps
     let now = Utc::now();
@@ -291,6 +299,9 @@ pub async fn add_drive(
         user_id: config.user_id,
         sync_root_id: None,
         ignore_patterns: Vec::new(),
+        excluded_folders: Vec::new(),
+        disable_virtual_files: false,
+        max_downloads: None,
         extra: Default::default(),
     };
 
@@ -363,6 +374,121 @@ pub async fn set_ignore_patterns(
     app_state
         .drive_manager
         .update_ignore_patterns(&drive_id, patterns)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    #[cfg(windows)]
+    app_state
+        .drive_manager
+        .persist()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Error for the folder commands on other platforms
+#[cfg(not(windows))]
+const WINDOWS_ONLY: &str = "Choosing folders is only available on Windows";
+
+/// Names of the folders in a cloud folder of a drive, or of its whole account
+#[tauri::command]
+pub async fn list_cloud_folders(
+    state: State<'_, AppStateHandle>,
+    drive_id: String,
+    path: String,
+    whole_account: bool,
+) -> CommandResult<Vec<String>> {
+    #[cfg(windows)]
+    { state.require()?.drive_manager.list_cloud_folders(&drive_id, &path, whole_account).await.map_err(|e| format!("{e:#}")) }
+    #[cfg(not(windows))]
+    { let _ = (state, drive_id, path, whole_account); Err(WINDOWS_ONLY.into()) }
+}
+
+/// Folders of a drive that are only kept in the cloud
+#[tauri::command]
+pub async fn get_excluded_folders(state: State<'_, AppStateHandle>, drive_id: String) -> CommandResult<Vec<String>> {
+    #[cfg(windows)]
+    { state.require()?.drive_manager.get_excluded_folders(&drive_id).await.map_err(|e| format!("{e:#}")) }
+    #[cfg(not(windows))]
+    { let _ = (state, drive_id); Err(WINDOWS_ONLY.into()) }
+}
+
+/// Set which folders of a drive are only kept in the cloud
+#[tauri::command]
+pub async fn set_excluded_folders(
+    state: State<'_, AppStateHandle>,
+    drive_id: String,
+    folders: Vec<String>,
+) -> CommandResult<()> {
+    #[cfg(windows)]
+    { state.require()?.drive_manager.set_excluded_folders(&drive_id, folders).await.map_err(|e| format!("{e:#}")) }
+    #[cfg(not(windows))]
+    { let _ = (state, drive_id, folders); Err(WINDOWS_ONLY.into()) }
+}
+
+/// Sync one more cloud folder with the account of an existing drive
+#[tauri::command]
+pub async fn add_synced_folder(
+    state: State<'_, AppStateHandle>,
+    drive_id: String,
+    name: String,
+    remote_path: String,
+    local_path: String,
+) -> CommandResult<String> {
+    #[cfg(windows)]
+    {
+        if is_root_drive(&local_path) {
+            return Err(t!("localPathCannotBeRootDrive").to_string());
+        }
+        state
+            .require()?
+            .drive_manager
+            .add_synced_folder(&drive_id, name, &remote_path, local_path.into())
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+    #[cfg(not(windows))]
+    { let _ = (state, drive_id, name, remote_path, local_path); Err(WINDOWS_ONLY.into()) }
+}
+
+/// Turn virtual files on or off for a drive
+#[tauri::command]
+pub async fn set_virtual_files(
+    state: State<'_, AppStateHandle>,
+    drive_id: String,
+    enabled: bool,
+) -> CommandResult<()> {
+    let app_state = state.require()?;
+
+    app_state
+        .drive_manager
+        .set_virtual_files(&drive_id, enabled)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    #[cfg(windows)]
+    app_state
+        .drive_manager
+        .persist()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Change how many files are downloaded at once for a drive
+#[tauri::command]
+pub async fn set_max_downloads(
+    state: State<'_, AppStateHandle>,
+    drive_id: String,
+    count: usize,
+) -> CommandResult<()> {
+    let app_state = state.require()?;
+
+    app_state
+        .drive_manager
+        .set_max_downloads(&drive_id, count)
         .await
         .map_err(|e| e.to_string())?;
 

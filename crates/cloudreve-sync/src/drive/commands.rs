@@ -5,9 +5,10 @@ use crate::{
         utility::WriteAt,
     },
     drive::{
+        ignore::is_ignore_file,
         mounts::Mount,
-        placeholder::CrPlaceholder,
-        sync::{GroupedFsEvents, SyncMode},
+        placeholder::{CrPlaceholder, mark_excluded},
+        sync::{DELETED, GroupedFsEvents, SyncMode},
         utils::{local_path_to_cr_uri, notify_shell_change},
     },
     inventory::ConflictState,
@@ -22,7 +23,7 @@ use cloudreve_api::{
     models::{
         explorer::{
             DeleteFileService, FileResponse, FileURLService, MoveFileService, RenameFileService,
-            metadata,
+            file_type, metadata,
         },
         uri::CrUri,
         user::Token,
@@ -173,6 +174,11 @@ pub enum ManagerCommand {
     /// Open storage/capacity details URL in browser
     OpenStorageDetailsUrl {
         syncroot_id: String,
+    },
+    /// Stop using a sync folder, because its disk is being ejected
+    LetGo {
+        drive_id: String,
+        done: std::sync::mpsc::Sender<()>,
     },
     /// Request to open the sync status window in the UI
     OpenSyncStatusWindow,
@@ -361,20 +367,19 @@ impl Mount {
 
         // Filter out files matching ignore patterns
         let matcher = self.ignore_matcher.read().await;
-        if !matcher.is_empty() {
-            placehodlers.retain(|file| {
-                let local_file_path = path.join(&file.name);
-                let ignored = matcher.is_match(&local_file_path);
-                if ignored {
-                    tracing::trace!(
-                        target: "drive::commands",
-                        path = %local_file_path.display(),
-                        "Filtering ignored file from placeholders"
-                    );
-                }
-                !ignored
-            });
-        }
+        placehodlers.retain(|file| {
+            let local_file_path = path.join(&file.name);
+            let ignored =
+                matcher.is_match_as(&local_file_path, file.file_type == file_type::FOLDER);
+            if ignored {
+                tracing::trace!(
+                    target: "drive::commands",
+                    path = %local_file_path.display(),
+                    "Filtering ignored file from placeholders"
+                );
+            }
+            !ignored
+        });
         drop(matcher);
 
         Ok(GetPlacehodlerResult {
@@ -431,6 +436,12 @@ impl Mount {
             return Ok(());
         }
         drop(matcher);
+
+        let sync_path = self.get_sync_path().await;
+        if let (Ok(from), Ok(to)) = (source.strip_prefix(&sync_path), destination.strip_prefix(&sync_path)) {
+            let name = |path: &Path| path.to_string_lossy().replace('\\', "/");
+            self.follow_renamed_folder(&name(from), &name(to)).await;
+        }
 
         // Commit rename in inventory
         self.inventory
@@ -585,7 +596,33 @@ impl Mount {
     }
 
     pub async fn process_fs_events(&self, events: GroupedFsEvents) -> Result<()> {
-        for (event_kind, events) in events {
+        let result = self.handle_fs_events(events).await;
+        // After the events, so their deletions have reached the cloud before anything is synced
+        self.apply_changed_ignore_files().await?;
+        result
+    }
+
+    async fn handle_fs_events(&self, events: GroupedFsEvents) -> Result<()> {
+        for (event_kind, mut events) in events {
+            if matches!(event_kind, EventKind::Remove(_)) {
+                // Losing the whole sync folder, or its disk, says nothing about the files in the cloud
+                let sync_path = self.get_sync_path().await;
+                if self.is_stopped() || !sync_path.is_dir() {
+                    tracing::warn!(target: "drive::commands", id = %self.id, "Sync folder is gone, not deleting anything from the cloud");
+                    continue;
+                }
+                events.retain(|event| event.paths[0] != sync_path && !self.was_removed_here(&event.paths[0]));
+            }
+            if event_kind != EventKind::Modify(ModifyKind::Any) {
+                // An ignore file was added, deleted or renamed. The matcher notices edits itself.
+                let matcher = self.ignore_matcher.read().await;
+                for path in events.iter().flat_map(|event| &event.paths) {
+                    if is_ignore_file(path) {
+                        matcher.mark_changed(path);
+                    }
+                }
+            }
+
             // Filter out events that were pre-registered by rename operations
             let filtered_events = self.event_blocker.filter_events(events, &event_kind);
 
@@ -602,6 +639,7 @@ impl Mount {
                             path = %dominated_path.display(),
                             "Ignoring event for path matching ignore pattern"
                         );
+                        mark_excluded(dominated_path);
                     }
                     !is_ignored
                 })
@@ -840,6 +878,7 @@ impl Mount {
             "Processing filesystem modify events"
         );
 
+        let download_all = self.config.read().await.disable_virtual_files;
         for (_, path) in path_uri_mappings {
             let placeholder_info = match LocalFileInfo::from_path(path.as_path()) {
                 Ok(info) => info,
@@ -870,7 +909,7 @@ impl Mount {
                 tracing::trace!(target: "drive::commands", path = %path.display(), "Hydration complete");
                 _ = notify_shell_change(&path, SHCNE_ATTRIBUTES);
                 continue;
-            } else if pin_state == PinState::Unpinned {
+            } else if pin_state == PinState::Unpinned && !download_all && !is_ignore_file(&path) {
                 tracing::debug!(target: "drive::commands", path = %path.display(), "Dehydrate unpinned file");
 
                 let mut placeholder = match OpenOptions::new()
@@ -962,8 +1001,8 @@ impl Mount {
     async fn process_fs_delete_events(
         &self,
         path_uri_mappings: HashMap<String, PathBuf>,
-        _sync_path: PathBuf,
-        _remote_base: String,
+        sync_path: PathBuf,
+        remote_base: String,
     ) -> Result<()> {
         tracing::debug!(
             target: "drive::commands",
@@ -971,6 +1010,28 @@ impl Mount {
             uris = ?path_uri_mappings,
             "Processing filesystem delete events"
         );
+        let mut whole = HashMap::new();
+        for (uri, path) in path_uri_mappings {
+            let parts = self.without_excluded(&path).await?;
+            if parts != [path.clone()] {
+                // Comes back here, because the cloud still has it with the excluded folder in it
+                let _ = self.command_tx.send(MountCommand::Sync {
+                    local_paths: vec![path],
+                    mode: SyncMode::PathOnly,
+                    user_initiated: false,
+                });
+                for part in parts {
+                    let uri = local_path_to_cr_uri(part.clone(), sync_path.clone(), remote_base.clone())?;
+                    whole.insert(uri.to_string(), part);
+                }
+            } else {
+                whole.insert(uri, path);
+            }
+        }
+        let path_uri_mappings = whole;
+        if path_uri_mappings.is_empty() {
+            return Ok(());
+        }
 
         let uris: Vec<String> = path_uri_mappings.keys().cloned().collect();
 
@@ -1005,7 +1066,7 @@ impl Mount {
             .await;
 
         // Determine which files were successfully deleted
-        let successful_paths = match delete_result {
+        let successful_paths: Vec<PathBuf> = match delete_result {
             Ok(_) => {
                 tracing::info!(
                     target: "drive::commands",
@@ -1026,6 +1087,9 @@ impl Mount {
         };
 
         if !successful_paths.is_empty() {
+            for path in &successful_paths {
+                self.record_deletion(DELETED, path, None);
+            }
             // Update local inventory to reflect successful deletions
             self.update_inventory_for_deletions(&successful_paths)
                 .context("Failed to update local inventory after deletions")?;
@@ -1142,7 +1206,7 @@ impl Mount {
     }
 
     /// Update the local inventory to remove entries for successfully deleted paths.
-    fn update_inventory_for_deletions(&self, paths: &[PathBuf]) -> Result<()> {
+    pub(crate) fn update_inventory_for_deletions(&self, paths: &[PathBuf]) -> Result<()> {
         let path_strs: Vec<&str> = paths
             .iter()
             .filter_map(|path| {

@@ -1,7 +1,7 @@
 use crate::{
     ffi::OperationControl,
     model::{Item, MutationPhase, Operation, ProviderError, ROOT, WORKING_SET, validate_name},
-    store::{CreateRecord, DomainStore, Snapshot, atomic_write},
+    store::{CreateRecord, DomainStore, Snapshot, atomic_write, read_json},
 };
 use anyhow::{Context, Result, ensure};
 use cloudreve_api::{
@@ -9,14 +9,16 @@ use cloudreve_api::{
     api::{
         ExplorerApi,
         explorer::{ExplorerApiExt, FileEventSubscription, FileEventsApi},
+        user::UserApi,
     },
     error::ApiError,
     models::{explorer::*, uri::CrUri, user::Token},
 };
 use cloudreve_sync::{
     Credentials, DriveConfig,
+    drive::ignore::{IgnoreMatcher, is_ignore_file},
     drive::web::view_online_url,
-    drive::types::SyncMode,
+    drive::types::{CapacitySummary, SyncMode},
     inventory::InventoryDb,
     uploader::{UploadParams, Uploader, UploaderConfig},
 };
@@ -25,33 +27,76 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    path::Path,
-    sync::{Arc, atomic::Ordering},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 mod mutations;
 mod conflicts;
 
 pub async fn execute(
-    store: DomainStore,
+    mut store: DomainStore,
     operation: Operation,
     control: Arc<OperationControl>,
 ) -> Result<Value> {
-    let mut session = Session::open(store, control).await?;
+    if let Operation::Thumbnail { id, destination } = &operation {
+        return thumbnail(store, id, destination).await;
+    }
+    let mut _slot = None;
+    if matches!(operation, Operation::Fetch { .. }) {
+        let directory = store.directory.clone();
+        _slot = DownloadSlot::take(&directory);
+        if _slot.is_none() {
+            drop(store);
+            while _slot.is_none() && !control.cancel.is_cancelled() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                _slot = DownloadSlot::take(&directory);
+            }
+            store = reopen(&directory, &control)?;
+        }
+    }
+    let mut session = Session::open(store, control.clone()).await?;
+    let ignore_changed = session.touches_ignore_file(&operation);
+    let finish = |mut value: Value| {
+        if ignore_changed && let Value::Object(value) = &mut value {
+            value.insert("ignore_changed".into(), true.into());
+        }
+        value
+    };
+    let state_path = session.store.directory.join("state.json");
+    if let Operation::Fetch { id, version, destination } = &operation
+        && let Some(item) = session.state.items.get(id).cloned()
+        && version.as_ref().is_none_or(|version| version == &item.content_version)
+    {
+        let client = unlocked_client(&session.config, &session.client).await?;
+        let directory = session.store.directory.clone();
+        // Unlocks the drive, so that several files can be downloaded at once
+        drop(session);
+        if let Some(download) = unchanged_download(&client, item, destination).await {
+            return download.finish(&control, &state_path).await.map(finish);
+        }
+        session = Session::open(reopen(&directory, &control)?, control.clone()).await?;
+    }
     let result = session.run(operation).await;
     // Never publish an anchor whose journal is only in memory.
-    match (result, session.store.save_state(&session.state)) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(error)) => Err(error),
+    let value = match (result, session.store.save_state(&session.state)) {
+        (result, Ok(())) => result?,
+        (Ok(_), Err(error)) => return Err(error),
         (Err(error), Err(persist)) => {
             let mut error = ProviderError::from_error(&error);
             error
                 .message
                 .push_str(&format!(". Cannot persist recovery state: {persist:#}"));
-            Err(error.into())
+            return Err(error.into());
         }
+    };
+    if let Some(download) = session.download.take() {
+        drop(session);
+        return download.finish(&control, &state_path).await.map(finish);
     }
+    Ok(finish(value))
 }
 
 async fn client_for(
@@ -145,8 +190,189 @@ pub(crate) async fn subscribe(
 
 pub(crate) async fn reconcile(store: DomainStore, control: Arc<OperationControl>) -> Result<()> {
     let mut session = Session::open(store, control).await?;
+    let before = session.state.items.clone();
     session.refresh().await?;
-    session.store.save_state(&session.state)
+    session.store.save_state(&session.state)?;
+    session.record_deletions(&before)
+}
+
+fn reopen(directory: &Path, control: &OperationControl) -> Result<DomainStore> {
+    let root = directory.parent().context("Missing storage directory")?;
+    let domain = directory.file_name().and_then(|name| name.to_str()).context("Invalid domain identifier")?;
+    DomainStore::open(root, domain, &control.cancel)
+}
+
+/// Keeps to the drive's limit of downloads at once, until it is dropped.
+pub(crate) struct DownloadSlot(PathBuf);
+
+static DOWNLOADS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+impl DownloadSlot {
+    pub(crate) fn take(directory: &Path) -> Option<Self> {
+        let limit = read_json::<DriveConfig>(&directory.join("config.json"))
+            .map_or(1, |config| config.max_downloads());
+        let mut downloads = DOWNLOADS.lock().unwrap_or_else(|error| error.into_inner());
+        let running = downloads.entry(directory.into()).or_default();
+        if *running >= limit {
+            return None;
+        }
+        *running += 1;
+        Some(Self(directory.into()))
+    }
+}
+
+impl Drop for DownloadSlot {
+    fn drop(&mut self) {
+        let mut downloads = DOWNLOADS.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(running) = downloads.get_mut(&self.0) {
+            *running -= 1;
+        }
+    }
+}
+
+/// The server may have to make the preview first, so the drive is only locked to renew the login.
+async fn thumbnail(store: DomainStore, id: &str, destination: &Path) -> Result<Value> {
+    let item = store.state()?.items.get(id).cloned()
+        .ok_or_else(|| ProviderError::new("no_such_item", "Item no longer exists"))?;
+    if item.folder {
+        return Ok(json!({}));
+    }
+    let (config, client) = client_for(&store, None).await?;
+    let client = unlocked_client(&config, &client).await?;
+    drop(store);
+    let url = match client.get_file_thumb(&item.uri, None).await {
+        Ok(thumb) => thumb.url,
+        Err(ApiError::ApiError { .. }) => return Ok(json!({})),
+        Err(error) => return Err(error.into()),
+    };
+    let image = download_client()?.get(&url).send().await?.error_for_status()?.bytes().await?;
+    tokio::fs::write(destination, &image).await?;
+    Ok(json!({}))
+}
+
+pub(crate) async fn capacity(root: PathBuf, domain: String, cancel: CancellationToken) -> Result<CapacitySummary> {
+    let config: DriveConfig = read_json(&root.join(&domain).join("config.json"))?;
+    let credentials = &config.credentials;
+    let valid = credentials.access_expires.as_deref()
+        .and_then(|expires| chrono::DateTime::parse_from_rfc3339(expires).ok())
+        .is_some_and(|expires| expires > chrono::Utc::now() + chrono::Duration::minutes(1));
+    let client = match &credentials.access_token {
+        Some(token) if valid => token_client(&config, token.clone()).await?,
+        _ => {
+            let store = tokio::task::spawn_blocking(move || DomainStore::open(&root, &domain, &cancel)).await??;
+            let (config, client) = client_for(&store, None).await?;
+            unlocked_client(&config, &client).await?
+        }
+    };
+    Ok(client.get_user_capacity().await?.into())
+}
+
+/// For requests while the drive is not locked. It cannot renew the login, because that would race
+/// with the locked operations.
+async fn unlocked_client(config: &DriveConfig, client: &Client) -> Result<Client> {
+    token_client(config, client.get_access_token().await?).await
+}
+
+async fn token_client(config: &DriveConfig, access_token: String) -> Result<Client> {
+    let client = Client::new(
+        ClientConfig::new(&config.instance_url)
+            .with_client_id(&config.id)
+            .with_user_agent(cloudreve_sync::USER_AGENT),
+    );
+    client
+        .set_tokens_with_expiry(&Token {
+            access_token,
+            refresh_token: String::new(),
+            access_expires: "2999-01-01T00:00:00Z".into(),
+            refresh_expires: "2999-01-01T00:00:00Z".into(),
+        })
+        .await?;
+    Ok(client)
+}
+
+/// Nothing if the file is not as we know it, or on any error: the locked way handles those.
+async fn unchanged_download(client: &Client, item: Item, destination: &Path) -> Option<Download> {
+    let file = client
+        .get_file_info(&GetFileInfoService { id: Some(item.remote_id.clone()), ..Default::default() })
+        .await
+        .ok()?;
+    let unchanged = !item.folder
+        && file.file_type == 0
+        && file.id == item.remote_id
+        && file.path == item.uri
+        && file.size == item.size
+        && !item.content_version.is_empty()
+        && file.primary_entity.as_ref() == Some(&item.content_version);
+    if !unchanged {
+        return None;
+    }
+    Download::prepare(client, item, destination.into()).await.ok()
+}
+
+impl Download {
+    async fn prepare(client: &Client, item: Item, destination: PathBuf) -> Result<Self> {
+        let url = if item.size > 0 { Some(content_url(client, &item).await?) } else { None };
+        Ok(Self { item, url, destination })
+    }
+
+    async fn finish(self, control: &OperationControl, state_path: &Path) -> Result<Value> {
+        self.run(control).await?;
+        // It may have been renamed or moved meanwhile, and macOS applies what we return
+        let current = read_json::<Snapshot>(state_path).ok()
+            .and_then(|mut state| state.items.remove(&self.item.id))
+            .filter(|current| current.content_version == self.item.content_version);
+        Ok(serde_json::to_value(current.unwrap_or(self.item))?)
+    }
+
+    async fn run(&self, control: &OperationControl) -> Result<()> {
+        let temporary = tempfile::NamedTempFile::new_in(
+            self.destination.parent().context("Missing download directory")?,
+        )?;
+        let mut output = tokio::fs::File::from_std(temporary.reopen()?);
+        let size = self.item.size as u64;
+        let mut length = 0u64;
+        control.total.store(size, Ordering::Relaxed);
+        if let Some(url) = &self.url {
+            let mut stream = download_client()?.get(url).send().await?.error_for_status()?.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                length += chunk.len() as u64;
+                ensure!(length <= size, "Download exceeds the pinned version's size");
+                output.write_all(&chunk).await?;
+                control.completed.store(length, Ordering::Relaxed);
+            }
+        }
+        ensure!(length == size, "Incomplete download");
+        output.sync_all().await?;
+        drop(output);
+        temporary
+            .persist_noclobber(&self.destination)
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+async fn content_url(client: &Client, item: &Item) -> Result<String> {
+    let urls = client
+        .get_file_url(&FileURLService {
+            uris: vec![item.uri.clone()],
+            entity: Some(item.content_version.clone()),
+            no_cache: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    ensure!(
+        urls.urls.len() == 1,
+        "Server did not return exactly one download URL"
+    );
+    Ok(urls.urls[0].url.clone())
+}
+
+fn download_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()?)
 }
 
 pub(crate) async fn apply_events(
@@ -155,11 +381,13 @@ pub(crate) async fn apply_events(
     control: Arc<OperationControl>,
 ) -> Result<bool> {
     let mut session = Session::open(store, control).await?;
-    let previous_scope = session.state.items.get(ROOT).map(|item| item.uri.clone());
+    let before = session.state.items.clone();
+    let previous_scope = before.get(ROOT).map(|item| item.uri.clone());
     session.apply_events(events).await?;
     let scope_changed =
         previous_scope != session.state.items.get(ROOT).map(|item| item.uri.clone());
     session.store.save_state(&session.state)?;
+    session.record_deletions(&before)?;
     Ok(scope_changed)
 }
 
@@ -169,6 +397,13 @@ struct Session {
     config: DriveConfig,
     client: Arc<Client>,
     control: Arc<OperationControl>,
+    download: Option<Download>,
+}
+
+struct Download {
+    item: Item,
+    url: Option<String>,
+    destination: PathBuf,
 }
 
 impl Session {
@@ -176,13 +411,107 @@ impl Session {
         let (config, client) = client_for(&store, None).await?;
         let mut state = store.state()?;
         state.upgrade_directory_population();
+        if state.keep_downloaded != config.disable_virtual_files {
+            state.keep_downloaded = config.disable_virtual_files;
+            let items = state.items.clone();
+            state.replace(items);
+        }
         Ok(Self {
             store,
             state,
             config,
             client,
             control,
+            download: None,
         })
+    }
+
+    /// Rules are read from the files on disk, like on Windows. The drive's own patterns only count
+    /// for new items: macOS deletes the cloud copy of a synchronized item that we exclude.
+    fn ignore_matcher(&self, new_item: bool) -> Result<Option<IgnoreMatcher>> {
+        let Some(root) = self.control.local_root.get().cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(if new_item {
+            IgnoreMatcher::new(&self.config.ignore_patterns, root)?
+        } else {
+            IgnoreMatcher::empty(root)
+        }))
+    }
+
+    fn local_path(&self, uri: &str) -> Result<Option<PathBuf>> {
+        let (Some(local), Some(root)) = (self.control.local_root.get(), self.state.items.get(ROOT))
+        else {
+            return Ok(None);
+        };
+        let depth = CrUri::new(&root.uri)?.elements().len();
+        let elements = CrUri::new(uri)?.elements();
+        Ok(Some(local.join(elements.iter().skip(depth).collect::<PathBuf>())))
+    }
+
+    fn is_ignored(&self, uri: &str, folder: bool, new_item: bool) -> Result<bool> {
+        let (Some(matcher), Some(path)) = (self.ignore_matcher(new_item)?, self.local_path(uri)?)
+        else {
+            return Ok(false);
+        };
+        Ok(matcher.is_match_as(&path, folder))
+    }
+
+    fn touches_ignore_file(&self, operation: &Operation) -> bool {
+        let is_ignore = |name: &str| is_ignore_file(Path::new(name));
+        let known = |id: &str| {
+            self.state.items.get(id).is_some_and(|item| !item.folder && is_ignore(&item.name))
+        };
+        match operation {
+            Operation::Create { name, folder, .. } => !folder && is_ignore(name),
+            Operation::Modify { id, name, .. } => {
+                known(id) || name.as_deref().is_some_and(is_ignore)
+            }
+            Operation::Delete { id, .. } => known(id),
+            // macOS only excludes a file once it is downloaded
+            Operation::Fetch { id, .. } => known(id) || self.state.items.get(id)
+                .is_some_and(|item| self.is_ignored(&item.uri, false, false).unwrap_or(false)),
+            _ => false,
+        }
+    }
+
+    fn ignored_items(&self) -> Result<Vec<String>> {
+        let Some(matcher) = self.ignore_matcher(false)? else {
+            return Ok(Vec::new());
+        };
+        let mut children: HashMap<&str, Vec<&Item>> = HashMap::new();
+        for item in self.state.items.values().filter(|item| item.id != ROOT) {
+            children.entry(&item.parent_id).or_default().push(item);
+        }
+        let mut ignored = Vec::new();
+        let mut folders = vec![ROOT];
+        while let Some(id) = folders.pop() {
+            for item in children.remove(id).unwrap_or_default() {
+                let Some(path) = self.local_path(&item.uri)? else {
+                    continue;
+                };
+                if matcher.is_match_as(&path, item.folder) {
+                    ignored.push(item.id.clone());
+                } else if item.folder {
+                    folders.push(&item.id);
+                }
+            }
+        }
+        Ok(ignored)
+    }
+
+    fn record_deletions(&self, before: &BTreeMap<String, Item>) -> Result<()> {
+        for item in before.values().filter(|item| {
+            !self.state.items.contains_key(&item.id)
+                && self.state.items.contains_key(&item.parent_id)
+        }) {
+            crate::activity::record_deletion(
+                &self.store.directory,
+                &self.config.id,
+                &CrUri::new(&item.uri)?.path(),
+            )?;
+        }
+        Ok(())
     }
 
     async fn ensure_cache(&mut self) -> Result<()> {
@@ -194,6 +523,7 @@ impl Session {
 
     async fn run(&mut self, operation: Operation) -> Result<Value> {
         match operation {
+            Operation::Thumbnail { .. } => unreachable!("execute() handles it without a session"),
             Operation::Anchor => Ok(json!({ "anchor": self.state.anchor() })),
             Operation::ConflictStatus { id } => {
                 ensure!(self.state.conflicts.get(&id).is_some_and(|record| record.resolved.is_none()),
@@ -211,6 +541,9 @@ impl Session {
                 self.state.needs_reconcile = true;
                 self.refresh().await?;
                 Ok(json!({ "retry_ids": [], "domain_wide": true }))
+            }
+            Operation::IgnoredItems => {
+                Ok(json!({ "retry_ids": self.ignored_items()?, "domain_wide": false }))
             }
             Operation::SyncItems { ids, parents } => self.sync_items(ids, parents).await,
             Operation::Enumerate { container } => {
@@ -293,8 +626,8 @@ impl Session {
                     )
                     .into());
                 }
-                self.download(&item, &destination).await?;
-                Ok(serde_json::to_value(item)?)
+                self.download = Some(Download::prepare(&self.client, item, destination).await?);
+                Ok(json!({}))
             }
             Operation::Create {
                 request_id,
@@ -324,6 +657,15 @@ impl Session {
                     id != ROOT,
                     ProviderError::new("permission", "Cannot modify the sync root")
                 );
+                let parent_uri = match parent.as_deref().and_then(|id| self.state.items.get(id)) {
+                    Some(parent) => parent.uri.clone(),
+                    None => CrUri::new(&item.uri)?.parent()?.to_string(),
+                };
+                let uri = CrUri::new(&parent_uri)?
+                    .join(&[name.as_deref().unwrap_or(&item.name)])
+                    .to_string();
+                // macOS downloads the item if needed, and then asks us to delete the cloud copy.
+                ensure!(!self.is_ignored(&uri, item.folder, false)?, excluded());
                 if contents.is_none()
                     && name.as_deref().is_none_or(|name| name == item.name)
                     && parent.as_deref().is_none_or(|parent| parent == item.parent_id)
@@ -445,6 +787,7 @@ impl Session {
                     )
                     .into());
                 }
+                let kept = self.is_ignored(&item.uri, item.folder, false)?;
                 // Retain a server-side recovery path instead of permanently erasing content.
                 self.client
                     .delete_files(&DeleteFileService {
@@ -458,9 +801,13 @@ impl Session {
                     items.remove(&child);
                     self.state.mutations.remove(&child);
                     self.state.conflicts.remove(&child);
+                    // An excluded item can be created again later, with the same request
+                    self.state.creates.retain(|_, record| {
+                        record.item.as_ref().is_none_or(|item| item.id != child)
+                    });
                 }
                 self.state.replace(items);
-                Ok(json!({}))
+                Ok(if kept { json!({ "kept_on_device": true }) } else { json!({}) })
             }
         }
     }
@@ -1049,61 +1396,6 @@ impl Session {
         Ok(())
     }
 
-    async fn content_response(&self, item: &Item) -> Result<reqwest::Response> {
-        let urls = self
-            .client
-            .get_file_url(&FileURLService {
-                uris: vec![item.uri.clone()],
-                entity: Some(item.content_version.clone()),
-                no_cache: Some(true),
-                ..Default::default()
-            })
-            .await?;
-        ensure!(
-            urls.urls.len() == 1,
-            "Server did not return exactly one download URL"
-        );
-        Ok(reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .read_timeout(std::time::Duration::from_secs(60))
-            .build()?
-            .get(&urls.urls[0].url)
-            .send()
-            .await?
-            .error_for_status()?)
-    }
-
-    async fn download(&self, item: &Item, destination: &Path) -> Result<()> {
-        let temporary = tempfile::NamedTempFile::new_in(
-            destination.parent().context("Missing download directory")?,
-        )?;
-        let mut output = tokio::fs::File::from_std(temporary.reopen()?);
-        let mut length = 0u64;
-        self.control
-            .total
-            .store(item.size as u64, Ordering::Relaxed);
-        if item.size > 0 {
-            let mut stream = self.content_response(item).await?.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                length += chunk.len() as u64;
-                ensure!(
-                    length <= item.size as u64,
-                    "Download exceeds the pinned version's size"
-                );
-                output.write_all(&chunk).await?;
-                self.control.completed.store(length, Ordering::Relaxed);
-            }
-        }
-        ensure!(length == item.size as u64, "Incomplete download");
-        output.sync_all().await?;
-        drop(output);
-        temporary
-            .persist_noclobber(destination)
-            .map_err(|e| e.error)?;
-        Ok(())
-    }
-
     async fn upload(&self, item: &Item, contents: &Path) -> Result<()> {
         ensure!(
             !item.folder && !item.content_version.is_empty(),
@@ -1207,6 +1499,7 @@ impl Session {
             )
         );
         let uri = CrUri::new(&parent.uri)?.join(&[name]).to_string();
+        ensure!(!self.is_ignored(&uri, folder, true)?, excluded());
         let digest = if let Some(path) = contents {
             content_digest(path).await?
         } else {
@@ -1303,6 +1596,10 @@ impl Session {
         record.complete = true;
         Ok(serde_json::to_value(item)?)
     }
+}
+
+fn excluded() -> ProviderError {
+    ProviderError::new("excluded", "Excluded by an ignore file; kept on this Mac only")
 }
 
 fn canonical(uri: &str) -> Result<String> {

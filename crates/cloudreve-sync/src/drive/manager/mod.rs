@@ -1,12 +1,13 @@
 mod command_handlers;
 pub(crate) mod favicon;
+mod folders;
 pub use super::types::*;
 
 use crate::drive::commands::ManagerCommand;
 use crate::drive::mounts::{Credentials, DriveConfig, Mount};
 use crate::EventBroadcaster;
 use crate::inventory::InventoryDb;
-use crate::tasks::TaskProgress;
+use crate::tasks::{TaskProgress, remove_leftover_downloads};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,6 +24,9 @@ pub struct DriveManager {
     pub(super) command_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<ManagerCommand>>>>,
     pub(super) processor_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(super) event_broadcaster: Arc<EventBroadcaster>,
+    offline: std::sync::Mutex<HashMap<String, folders::Offline>>,
+    changing: Mutex<()>,
+    pub(super) watch_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl DriveManager {
@@ -36,17 +40,26 @@ impl DriveManager {
                 .context("Failed to create .cloudreve config directory")?;
         }
 
+        let inventory = InventoryDb::new().context("Failed to create inventory database")?;
+        Ok(Self::with_dir(config_dir, inventory, event_broadcaster))
+    }
+
+    /// Keeps the settings in `config_dir` instead of the user's home folder, for tests
+    pub fn with_dir(config_dir: PathBuf, inventory: InventoryDb, event_broadcaster: Arc<EventBroadcaster>) -> Self {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
 
-        Ok(Self {
+        Self {
             config_dir,
             drives: Arc::new(RwLock::new(HashMap::new())),
-            inventory: Arc::new(InventoryDb::new().context("Failed to create inventory database")?),
+            inventory: Arc::new(inventory),
             command_tx,
             command_rx: Arc::new(Mutex::new(Some(command_rx))),
             processor_handle: Arc::new(Mutex::new(None)),
             event_broadcaster: event_broadcaster,
-        })
+            offline: Default::default(),
+            changing: Mutex::new(()),
+            watch_handle: Mutex::new(None),
+        }
     }
 
     pub fn get_inventory(&self) -> Arc<InventoryDb> {
@@ -82,15 +95,28 @@ impl DriveManager {
         let state: DriveState =
             serde_json::from_str(&content).context("Failed to parse drive config")?;
 
+        // Before any download starts
+        let parents = state.drives.iter().filter_map(|config| config.sync_path.parent());
+        for dir in std::iter::once(std::env::temp_dir().as_path()).chain(parents) {
+            remove_leftover_downloads(dir);
+        }
+
         // Add drives to manager
+        let _changing = self.changing.lock().await;
         let mut count = 0;
         for config in state.drives.iter() {
+            if !config.sync_path.is_dir() {
+                tracing::warn!(target: "drive", drive_id = %config.id, path = %config.sync_path.display(), "Sync folder is missing, waiting for it");
+                self.set_offline(config.clone(), Duration::ZERO);
+                continue;
+            }
             match self.add_drive(config.clone()).await {
                 Ok(_) => {
                     count += 1;
                 }
                 Err(e) => {
-                    tracing::error!(target: "drive", drive_id = %config.id, error = ?e, "Failed to add drive, skipping");
+                    tracing::error!(target: "drive", drive_id = %config.id, error = ?e, "Failed to add drive, trying again later");
+                    self.set_offline(config.clone(), folders::RETRY);
                     // crate::utils::toast::send_warning_toast(
                     //     &t!("driveLoadFailed"),
                     //     &format!("{}: {}", config.name, e),
@@ -99,7 +125,7 @@ impl DriveManager {
             }
         }
 
-        if count == 0 {
+        if state.drives.is_empty() {
             self.event_broadcaster.no_drive();
         }
 
@@ -122,10 +148,13 @@ impl DriveManager {
             let config = mount.get_config().await;
             new_state.drives.push(config);
         }
+        let offline = self.offline_configs();
+        new_state.drives.extend(offline.into_iter().filter(|config| !write_guard.contains_key(&config.id)));
 
         let content =
             serde_json::to_string_pretty(&new_state).context("Failed to serialize drive state")?;
-        fs::write(&config_file, content).context("Failed to write drive config file")?;
+        crate::config::write_atomic(&config_file, &content)
+            .context("Failed to write drive config file")?;
 
         tracing::info!(target: "drive", count = new_state.drives.len(), "Persisted drive(s) to config");
 
@@ -150,6 +179,9 @@ impl DriveManager {
 
     /// Add a new drive
     pub async fn add_drive(&self, mut config: DriveConfig) -> Result<String> {
+        // Windows refuses to register a folder that was typed with forward slashes
+        config.sync_path = config.sync_path.components().collect();
+
         // Fetch favicon if icon_path is not set or doesn't exist
         if config.icon_path.is_none()
             || !config
@@ -179,6 +211,7 @@ impl DriveManager {
         .await;
         if let Err(e) = mount.start().await {
             tracing::error!(target: "drive", error = ?e, "Failed to start drive");
+            mount.stop().await;
             return Err(e).context("Failed to start drive");
         }
 
@@ -235,6 +268,10 @@ impl DriveManager {
     ///
     /// Note: The caller is responsible for calling `persist()` after this to save the config.
     pub async fn remove_drive(&self, id: &str) -> Result<Option<DriveConfig>> {
+        let _changing = self.changing.lock().await;
+        if let Some(config) = self.remove_offline(id).await? {
+            return Ok(Some(config));
+        }
         let mut write_guard = self.drives.write().await;
 
         // Remove the mount from the map
@@ -253,9 +290,7 @@ impl DriveManager {
         mount.delete().await.context("Failed to delete mount")?;
 
         // Broadcast no_drive event if no drives remain
-        if self.drives.read().await.is_empty() {
-            self.event_broadcaster.no_drive();
-        }
+        self.broadcast_if_no_drive().await;
 
         tracing::info!(target: "drive::manager", drive_id = %id, "Drive removed successfully");
 
@@ -409,6 +444,27 @@ impl DriveManager {
         mount.update_ignore_patterns(patterns).await
     }
 
+    /// Turn virtual files on or off for a drive
+    pub async fn set_virtual_files(&self, id: &str, enabled: bool) -> Result<()> {
+        let read_guard = self.drives.read().await;
+        let mount = read_guard
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("Drive not found: {}", id))?;
+        mount.set_virtual_files(enabled).await
+    }
+
+    /// Change how many files are downloaded at once for a drive
+    pub async fn set_max_downloads(&self, id: &str, count: usize) -> Result<()> {
+        let read_guard = self.drives.read().await;
+        let mount = read_guard
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("Drive not found: {}", id))?;
+        let mut config = mount.config.write().await;
+        config.max_downloads = Some(count);
+        mount.task_queue.set_max_downloads(config.max_downloads());
+        Ok(())
+    }
+
     /// Enable/disable a drive
     pub async fn set_drive_enabled(&self, _id: &str, _enabled: bool) -> Result<()> {
         Err(anyhow::anyhow!("Not implemented"))
@@ -448,6 +504,15 @@ impl DriveManager {
         for mount in read_guard.values() {
             drives.push(mount.get_config().await);
         }
+        let offline = self.offline_configs();
+        // Their tasks wait for the folder to come back
+        let waiting = |id: &str| !read_guard.contains_key(id) && offline.iter().any(|config| config.id == id);
+        let mut active_count = self.inventory.count_active_tasks(drive_id)?;
+        for config in &offline {
+            if waiting(&config.id) && drive_id.is_none_or(|id| id == config.id) {
+                active_count -= self.inventory.count_active_tasks(Some(&config.id))?;
+            }
+        }
 
         // Query recent tasks from inventory (filtered by drive_id if provided)
         let recent_tasks = self
@@ -479,15 +544,18 @@ impl DriveManager {
         let active_tasks: Vec<TaskWithProgress> = recent_tasks
             .active
             .into_iter()
+            .filter(|task| !waiting(&task.drive_id))
             .map(|task| {
                 let progress = progress_map.remove(&task.id);
                 TaskWithProgress { task, live_progress: progress }
             })
             .collect();
 
+        drives.extend(offline.iter().filter(|config| !read_guard.contains_key(&config.id)).cloned());
         Ok(StatusSummary {
             drives,
             active_tasks,
+            active_count,
             finished_tasks: recent_tasks.finished,
         })
     }
@@ -600,19 +668,12 @@ impl DriveManager {
                 }
             };
 
-            drives_info.push(DriveInfo {
-                id: config.id.clone(),
-                name: config.name.clone(),
-                instance_url: config.instance_url.clone(),
-                sync_path: config.sync_path.to_string_lossy().to_string(),
-                icon_path: config.icon_path.clone(),
-                remote_path: config.remote_path.clone(),
-                raw_icon_path: config.raw_icon_path.clone(),
-                enabled: config.enabled,
-                user_id: config.user_id.clone(),
-                status,
-                capacity,
-            });
+            drives_info.push(drive_info(&config, status, capacity));
+        }
+        for config in self.offline_configs() {
+            if !read_guard.contains_key(&config.id) {
+                drives_info.push(drive_info(&config, DriveInfoStatus::Disconnected, None));
+            }
         }
 
         Ok(drives_info)
@@ -625,6 +686,9 @@ impl DriveManager {
 
     pub async fn shutdown(&self) {
         tracing::info!(target: "drive::manager", "Shutting down DriveManager");
+        if let Some(handle) = self.watch_handle.lock().await.take() {
+            handle.abort();
+        }
 
         // Close the command channel to signal the processor task to stop
         drop(self.command_tx.clone());
@@ -658,23 +722,7 @@ impl DriveManager {
         }
 
         match mount.get_drive_props() {
-            Ok(Some(props)) => props.capacity.map(|cap| {
-                let percentage = if cap.total > 0 {
-                    (cap.used as f64 / cap.total as f64) * 100.0
-                } else {
-                    0.0
-                };
-                CapacitySummary {
-                    total: cap.total,
-                    used: cap.used,
-                    label: format!(
-                        "{} / {} ({:.1}%)",
-                        format_bytes(cap.used),
-                        format_bytes(cap.total),
-                        percentage
-                    ),
-                }
-            }),
+            Ok(Some(props)) => props.capacity.map(Into::into),
             Ok(None) => None,
             Err(e) => {
                 tracing::warn!(target: "drive::manager", drive_id = %drive_id, error = %e, "Failed to get drive props");
@@ -685,12 +733,31 @@ impl DriveManager {
 
     /// Get the count of active tasks for a drive
     fn get_active_task_count(&self, drive_id: &str) -> usize {
-        match self.inventory.query_recent_tasks(Some(drive_id)) {
-            Ok(tasks) => tasks.active.len(),
+        match self.inventory.count_active_tasks(Some(drive_id)) {
+            Ok(count) => count as usize,
             Err(e) => {
-                tracing::warn!(target: "drive::manager", drive_id = %drive_id, error = %e, "Failed to query recent tasks");
+                tracing::warn!(target: "drive::manager", drive_id = %drive_id, error = %e, "Failed to count active tasks");
                 0
             }
         }
+    }
+}
+
+/// Drive information for the settings UI
+fn drive_info(config: &DriveConfig, status: DriveInfoStatus, capacity: Option<CapacitySummary>) -> DriveInfo {
+    DriveInfo {
+        id: config.id.clone(),
+        name: config.name.clone(),
+        instance_url: config.instance_url.clone(),
+        sync_path: config.sync_path.to_string_lossy().to_string(),
+        icon_path: config.icon_path.clone(),
+        remote_path: config.remote_path.clone(),
+        raw_icon_path: config.raw_icon_path.clone(),
+        enabled: config.enabled,
+        user_id: config.user_id.clone(),
+        status,
+        capacity,
+        virtual_files: !config.disable_virtual_files,
+        max_downloads: config.max_downloads(),
     }
 }

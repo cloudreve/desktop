@@ -22,6 +22,7 @@ struct BackendFailure: Decodable {
         case "server_unreachable": providerCode = .serverUnreachable
         case "directory_not_empty": providerCode = .directoryNotEmpty
         case "conflict", "metadata_changed", "unsupported", "rollback_failed": providerCode = .cannotSynchronize
+        case "excluded": providerCode = .excludedFromSync
         case "permission":
             return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError,
                            userInfo: [NSLocalizedDescriptionKey: message])
@@ -45,6 +46,7 @@ private struct Envelope<T: Decodable>: Decodable {
 }
 
 struct EmptyResult: Decodable {}
+struct DeleteResult: Decodable { let ignoreChanged: Bool? }
 struct WebURLResult: Decodable { let url: String }
 struct ManualSyncResult: Decodable { let retryIds: [String]; let domainWide: Bool }
 struct AnchorResult: Decodable { let anchor: String }
@@ -59,11 +61,20 @@ struct ChangeResult: Decodable {
 final class Backend {
     private let domain: String
     private let queue = DispatchQueue(label: "org.cloudreve.file-provider.backend", qos: .utility)
+    private let downloads = DispatchQueue(label: "org.cloudreve.file-provider.downloads", qos: .utility, attributes: .concurrent)
+    private let previews: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 4
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
     private let lock = NSLock()
     private var running: [String: Progress] = [:]
     private var uploadingItems: [String: String] = [:]
     private var invalidated = false
     private var watcher: String?
+    private var localRoot: URL?
+    private let localRootLock = NSLock()
     private let logger = Logger(subsystem: "cloudreve.desktop.fileprovider", category: "backend")
 
     init(domain: NSFileProviderDomain) {
@@ -77,6 +88,28 @@ final class Backend {
             throw CocoaError(.fileReadNoPermission)
         }
         return container.appendingPathComponent("Cloudreve").path
+    }
+
+    private func localRootPath() -> String? {
+        localRootLock.lock()
+        defer { localRootLock.unlock() }
+        if let root = localRoot { return root.path }
+        guard let manager = NSFileProviderManager(for: NSFileProviderDomain(
+            identifier: NSFileProviderDomainIdentifier(domain), displayName: "Cloudreve")) else { return nil }
+        let done = DispatchSemaphore(value: 0)
+        var result: URL?
+        manager.getUserVisibleURL(for: .rootContainer) { url, error in
+            if let error = error {
+                self.logger.error("Cannot locate the drive's folder: \(error.localizedDescription, privacy: .private)")
+            }
+            result = url
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 10) == .success, let url = result else { return nil }
+        // Access lasts as long as this process
+        _ = url.startAccessingSecurityScopedResource()
+        localRoot = url
+        return url.path
     }
 
     private func startWatching() {
@@ -123,7 +156,7 @@ final class Backend {
         lock.unlock()
         progress.cancellationHandler = { crfp_cancel(id) }
         if progress.isCancelled { crfp_cancel(id) }
-        queue.async {
+        let work = {
             defer { crfp_end(id) }
             let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
             timer.schedule(deadline: .now(), repeating: .milliseconds(200))
@@ -138,10 +171,18 @@ final class Backend {
             timer.resume()
             let result: Result<T, Error>
             do {
-                let data = try JSONSerialization.data(withJSONObject: [
+                var request: [String: Any] = [
                     "request_id": id, "storage_path": try self.storagePath(),
                     "domain_id": self.domain, "operation": operation,
-                ])
+                ]
+                if ["create", "modify", "delete", "ignored_items"].contains(operation["kind"] as? String) {
+                    // Without it, ignored files would be uploaded. macOS tries again later.
+                    guard let root = self.localRootPath() else { throw NSFileProviderError(.serverUnreachable) }
+                    request["local_root"] = root
+                } else if operation["kind"] as? String == "fetch" {
+                    request["local_root"] = self.localRootPath()
+                }
+                let data = try JSONSerialization.data(withJSONObject: request)
                 guard let response = crfp_call(String(decoding: data, as: UTF8.self)) else {
                     throw CocoaError(.xpcConnectionReplyInvalid)
                 }
@@ -163,6 +204,11 @@ final class Backend {
             self.uploadingItems.removeValue(forKey: id)
             self.lock.unlock()
             completion(result)
+        }
+        switch operation["kind"] as? String {
+        case "thumbnail": previews.addOperation(work)
+        case "fetch": downloads.async(execute: work)
+        default: queue.async(execute: work)
         }
         return progress
     }
