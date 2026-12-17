@@ -23,6 +23,7 @@ pub(crate) struct OperationControl {
     pub cancel: CancellationToken,
     pub completed: AtomicU64,
     pub total: AtomicU64,
+    pub local_root: OnceLock<PathBuf>,
     activity: Mutex<Option<crate::activity::Activity>>,
 }
 
@@ -45,6 +46,8 @@ struct Request {
     storage_path: PathBuf,
     domain_id: String,
     operation: Operation,
+    #[serde(default)]
+    local_root: Option<PathBuf>,
 }
 
 fn dispatch(input: &str) -> anyhow::Result<Value> {
@@ -56,6 +59,9 @@ fn dispatch(input: &str) -> anyhow::Result<Value> {
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Operation was not registered"))?;
     let request_id = request.request_id.clone();
+    if let Some(root) = request.local_root.clone() {
+        let _ = control.local_root.set(root);
+    }
     let worker_control = control.clone();
     // libdispatch callback threads can have only ~512 KiB of stack. Do not build
     // or poll the deeply nested upload future on that foreign thread.

@@ -5,10 +5,10 @@
 //! - Tracks download progress with speed and ETA calculation
 //! - Replaces the placeholder file content atomically when finished
 //! - Uses CrPlaceholder to convert and mark the file as in-sync
-//! - Only operates on hydrated placeholder files
+//! - Fills dehydrated placeholder files through the Windows Cloud Files API instead
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{
         Arc,
@@ -28,12 +28,27 @@ use uuid::Uuid;
 
 use crate::{
     cfapi::placeholder::LocalFileInfo,
-    drive::{placeholder::CrPlaceholder, utils::local_path_to_cr_uri},
+    drive::{placeholder::{CrPlaceholder, hydrate_file}, utils::local_path_to_cr_uri},
     inventory::{FileMetadata, InventoryDb},
     tasks::queue::QueuedTask,
 };
 
 use super::types::TaskProgress;
+
+const TEMP_PREFIX: &str = "cloudreve_download_";
+
+/// Deletes what downloads left in `dir` when the app was closed. Only safe before downloads start.
+pub fn remove_leftover_downloads(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let id = name.to_str().and_then(|name| name.strip_prefix(TEMP_PREFIX));
+        if id.is_some_and(|id| Uuid::parse_str(id).is_ok())
+            && let Err(e) = std::fs::remove_file(entry.path())
+        {
+            warn!(target: "tasks::download", path = %entry.path().display(), error = %e, "Failed to remove leftover download");
+        }
+    }
+}
 
 /// Progress tracker for download operations.
 /// Uses atomic counters for thread-safe byte tracking and sliding window for speed calculation.
@@ -245,13 +260,22 @@ impl<'a> DownloadTask<'a> {
         }
 
         // partial_on_disk means the file content is NOT fully present locally
-        // We need the file to be hydrated (NOT partial_on_disk) to replace its content
         if local_file_info.partial_on_disk() {
             info!(
                 target: "tasks::download",
                 task_id = %self.task.task_id,
                 local_path = %self.task.payload.local_path_display(),
-                "File is not fully hydrated, skipping download - file must be hydrated first"
+                "Hydrating placeholder"
+            );
+            return hydrate_file(self.task.payload.local_path.clone()).await;
+        }
+
+        if !local_file_info.in_sync() {
+            info!(
+                target: "tasks::download",
+                task_id = %self.task.task_id,
+                local_path = %self.task.payload.local_path_display(),
+                "File was edited locally, skipping download"
             );
             return Ok(());
         }
@@ -313,6 +337,16 @@ impl<'a> DownloadTask<'a> {
             .await
             .context("failed to get file info from remote")?;
 
+        // The file may have been opened, and so downloaded, while this task was queued
+        let up_to_date = self.inventory_meta.as_ref().is_some_and(|meta| {
+            meta.etag == file_info.primary_entity.as_deref().unwrap_or_default()
+                && chrono::DateTime::parse_from_rfc3339(&file_info.updated_at)
+                    .is_ok_and(|updated_at| updated_at.timestamp() == meta.updated_at)
+        });
+        if up_to_date {
+            return Ok(());
+        }
+
         let file_size = file_info.size as u64;
         self.remote_file_info = Some(file_info);
 
@@ -346,8 +380,16 @@ impl<'a> DownloadTask<'a> {
 
         // Create temp file for download
         let temp_dir = std::env::temp_dir();
-        let temp_file_name = format!("cloudreve_download_{}", self.task.task_id);
-        let temp_path = temp_dir.join(&temp_file_name);
+        let temp_file_name = format!("{TEMP_PREFIX}{}", self.task.task_id);
+        let mut temp_path = temp_dir.join(&temp_file_name);
+        // From another drive it would be copied over the local file, and closing the app halfway
+        // would leave a damaged one. On the same drive it is swapped in at once.
+        if let Some(parent) = self.sync_path.parent()
+            && parent.components().next() != temp_dir.components().next()
+            && std::fs::File::create(parent.join(&temp_file_name)).is_ok()
+        {
+            temp_path = parent.join(&temp_file_name);
+        }
 
         // Clean up any existing temp file
         if temp_path.exists() {
@@ -372,9 +414,19 @@ impl<'a> DownloadTask<'a> {
                 let final_update = tracker.create_update();
                 reporter.on_progress(&final_update);
 
-                // Replace placeholder file with downloaded content and commit
-                self.replace_and_commit_placeholder(&temp_path)
-                    .context("failed to replace and commit placeholder")?;
+                // Replace placeholder file with downloaded content and commit, unless it was edited
+                // during the download
+                if LocalFileInfo::from_path(local_path)?.in_sync() {
+                    self.replace_and_commit_placeholder(&temp_path)
+                        .context("failed to replace and commit placeholder")?;
+                } else {
+                    warn!(
+                        target: "tasks::download",
+                        task_id = %self.task.task_id,
+                        local_path = %self.task.payload.local_path_display(),
+                        "File was edited during its download, keeping the local version"
+                    );
+                }
 
                 // Clean up temp file
                 if temp_path.exists() {
@@ -542,5 +594,23 @@ impl<'a> DownloadTask<'a> {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_leftover_downloads_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let leftover = dir.path().join(format!("{TEMP_PREFIX}{}", Uuid::new_v4()));
+        let others = ["cloudreve_download_notes.txt", "photo.jpg"].map(|name| dir.path().join(name));
+        for path in others.iter().chain([&leftover]) {
+            std::fs::write(path, "x").unwrap();
+        }
+        remove_leftover_downloads(dir.path());
+        assert!(!leftover.exists());
+        assert!(others.iter().all(|path| path.exists()));
     }
 }

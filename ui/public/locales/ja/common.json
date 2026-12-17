@@ -46,7 +46,9 @@
     "syncingStatus": "{{count}} 個のファイルを同期中...",
     "upToDate": "ファイルは最新です。",
     "waiting": "待機中...",
-    "processing": "処理中..."
+    "processing": "処理中...",
+    "deleted": "削除済み",
+    "removedFromCloud": "Cloudreve から削除し、このデバイスには保持"
   },
   "settings": {
     "title": "設定",
@@ -83,15 +85,30 @@
     "reauthorize": "再認証",
     "deleteDrive": "削除",
     "deleteDriveConfirm": "「{{name}}」を削除してもよろしいですか？",
+    "virtualFiles": "仮想ファイル",
+    "virtualFilesDescription": "ファイルは開いたときにダウンロードされます。オフにすると、すべてをこのデバイスに保存します。",
+    "maxDownloads": "同時ダウンロード数",
+    "maxDownloadsDescription": "同時にダウンロードするファイルの数。多いほど通常は速くなりますが、サーバーと回線の負荷が増えます。",
+    "virtualFilesDisableConfirm": "「{{name}}」の仮想ファイルをオフにしますか？ドライブ全体がこのデバイスにダウンロードされ、変更も自動的にダウンロードされます。十分な空き容量があることを確認してください。",
+    "chooseFolders": "フォルダを選択",
+    "chooseFoldersDescription": "チェックを外したフォルダはクラウドに残り、この PC からは削除されます。新しいフォルダは、チェックを外さない限り同期されます。",
+    "syncAnotherFolder": "別のフォルダを同期",
+    "syncAnotherFolderDescription": "クラウドのフォルダと、この PC での保存先を選んでください。NTFS 形式の外付けドライブも使えます。",
+    "cloudFolder": "クラウドのフォルダ",
+    "allFiles": "すべてのファイル",
+    "noFolders": "フォルダなし",
+    "startSync": "同期を開始",
+    "disconnectedDescription": "この PC 上のフォルダが見つかりません。外付けドライブにある場合は、接続すると自動的に同期が再開されます。",
     "ignorePatterns": "除外パターン",
     "ignorePatternsTitle": "除外パターンの編集",
-    "ignorePatternsDescription": "gitignore 形式のパターンを1行に1つずつ入力してください。一致したファイルは同期されません。",
+    "ignorePatternsDescription": "gitignore 形式のパターンを1行に1つずつ入力してください。一致したファイルは同期されません。フォルダーに .ignore または .cloudreveignore ファイルを置くと、そのフォルダー以下にルールを適用できます。追加すると、一致するファイルは Cloudreve から削除され、このデバイスには残ります。空のファイルを置くと、フォルダー全体が無視されます。",
     "ignorePatternsPlaceholder": "*.log\nnode_modules\n*.tmp",
     "ignorePatternsError": "パターンが無効です：{{message}}",
     "save": "保存",
     "cancel": "キャンセル",
     "driveStatus": {
       "active": "アクティブ",
+      "disconnected": "フォルダが見つかりません",
       "eventPushLost": "リアルタイムイベントプッシュが切断",
       "credentialExpired": "認証期限切れ"
     }

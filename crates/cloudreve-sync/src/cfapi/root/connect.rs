@@ -42,6 +42,11 @@ impl<T> Connection<T> {
         &self.filter
     }
 
+    /// Whether a callback is still running. Each one holds the filter until it has answered Windows.
+    pub fn is_busy(&self) -> bool {
+        Arc::strong_count(&self.filter) > 1
+    }
+
     pub fn disconnect(&self) -> Result<()> {
         unsafe { CfDisconnectSyncRoot(CF_CONNECTION_KEY(self.connection_key)) }?;
         Ok(())

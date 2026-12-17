@@ -3,9 +3,10 @@ use crate::{
     store::{DomainStore, private_dir, read_json},
     watcher::{Role, Watcher},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use cloudreve_sync::{
     Credentials, DriveConfig, DriveInfo, DriveInfoStatus, EventBroadcaster, StatusSummary,
+    drive::{ignore::IgnoreMatcher, types::CapacitySummary},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,6 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +33,7 @@ pub struct DriveManager {
     unavailable: Mutex<HashSet<String>>,
     watchers: Mutex<HashMap<String, Watcher>>,
     notification_stop: CancellationToken,
+    storage: Arc<Mutex<HashMap<String, CapacitySummary>>>,
 }
 
 impl DriveManager {
@@ -44,6 +47,7 @@ impl DriveManager {
             unavailable: Mutex::default(),
             watchers: Mutex::default(),
             notification_stop: CancellationToken::new(),
+            storage: Arc::default(),
         })
     }
 
@@ -113,10 +117,6 @@ impl DriveManager {
     }
 
     pub async fn add_drive(&self, mut config: DriveConfig) -> Result<String> {
-        ensure!(
-            config.ignore_patterns.is_empty(),
-            "Ignore patterns are not supported by File Provider"
-        );
         let uri = cloudreve_api::models::uri::CrUri::new(&config.remote_path)?;
         ensure!(
             !uri.is_search() && uri.fs() == "my",
@@ -217,14 +217,17 @@ impl DriveManager {
             .filter(|drive| drive_id.is_none_or(|id| id == drive.id))
         {
             let (active, finished) = crate::activity::recent(&self.directory.join(&drive.id))?;
-            active_tasks.extend(active.into_iter().filter(|task| task.task.task_type == "upload"));
-            finished_tasks.extend(finished.into_iter().filter(|task| task.task_type == "upload"));
+            active_tasks.extend(active.into_iter().filter(|task|
+                matches!(task.task.task_type.as_str(), "upload" | "download")));
+            finished_tasks.extend(finished.into_iter().filter(|task|
+                matches!(task.task_type.as_str(), "upload" | "download" | "delete" | "remove_from_cloud")));
         }
         active_tasks.sort_by_key(|task| std::cmp::Reverse(task.task.updated_at));
         finished_tasks.sort_by_key(|task| std::cmp::Reverse(task.updated_at));
         finished_tasks.truncate(100);
         Ok(StatusSummary {
             drives,
+            active_count: active_tasks.len() as i64,
             active_tasks,
             finished_tasks,
         })
@@ -241,10 +244,16 @@ impl DriveManager {
                 self.watchers.lock().await.remove(&config.id);
             }
         }
+        let ready = configs.iter().map(|config| &config.id)
+            .filter(|id| statuses.get(*id) == Some(&DomainStatus::Ready));
+        self.refresh_storage(ready).await;
+        let storage = self.storage.lock().await;
         let unavailable = self.unavailable.lock().await;
         Ok(configs
             .into_iter()
-            .map(|config| DriveInfo {
+            .map(|config| {
+                let max_downloads = config.max_downloads();
+                DriveInfo {
                 status: if statuses.get(&config.id) == Some(&DomainStatus::NeedsEnablement) {
                     DriveInfoStatus::NeedsEnablement
                 } else if unavailable.contains(&config.id)
@@ -258,6 +267,7 @@ impl DriveManager {
                 } else {
                     DriveInfoStatus::SystemManaged
                 },
+                capacity: storage.get(&config.id).cloned(),
                 id: config.id,
                 name: config.name,
                 instance_url: config.instance_url,
@@ -267,9 +277,27 @@ impl DriveManager {
                 raw_icon_path: config.raw_icon_path,
                 enabled: config.enabled,
                 user_id: config.user_id,
-                capacity: None,
-            })
+                virtual_files: !config.disable_virtual_files,
+                max_downloads,
+            }})
             .collect())
+    }
+
+    /// Waits at most two seconds, so that a slow server or a busy drive does not hold up Settings.
+    async fn refresh_storage(&self, ids: impl Iterator<Item = &String>) {
+        let cancel = CancellationToken::new();
+        let tasks: Vec<_> = ids.cloned().map(|id| {
+            let (root, storage, cancel) = (self.directory.clone(), self.storage.clone(), cancel.clone());
+            // Never aborted: it may be renewing the login
+            tokio::spawn(async move {
+                match crate::backend::capacity(root, id.clone(), cancel).await {
+                    Ok(capacity) => { storage.lock().await.insert(id, capacity); }
+                    Err(error) => tracing::debug!(drive = %id, %error, "Cannot read the used storage"),
+                }
+            })
+        }).collect();
+        let _ = tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(tasks)).await;
+        cancel.cancel();
     }
 
     pub async fn get_sync_status(&self, id: &str) -> Result<serde_json::Value> {
@@ -357,6 +385,7 @@ impl DriveManager {
         crate::backend::execute(store, crate::Operation::Reconcile, Arc::default()).await?;
         native::call_async::<bool>(json!({ "kind": "signal", "id": drive_id })).await?;
         native::call_async::<bool>(json!({ "kind": "retry_network", "id": drive_id })).await?;
+        native::call_async::<bool>(json!({ "kind": "retry_excluded", "id": drive_id })).await?;
         Ok(())
     }
 
@@ -441,12 +470,56 @@ impl DriveManager {
         Ok(())
     }
 
-    pub async fn get_ignore_patterns(&self, _id: &str) -> Result<Vec<String>> {
-        bail!("Ignore patterns are not supported by File Provider")
+    pub async fn get_ignore_patterns(&self, id: &str) -> Result<Vec<String>> {
+        let config = self.configurations()?.into_iter().find(|config| config.id == id);
+        Ok(config.context("Unknown drive")?.ignore_patterns)
     }
-    pub async fn update_ignore_patterns(&self, _id: &str, _patterns: Vec<String>) -> Result<()> {
-        bail!("Ignore patterns are not supported by File Provider")
+
+    pub async fn update_ignore_patterns(&self, id: &str, patterns: Vec<String>) -> Result<()> {
+        IgnoreMatcher::new(&patterns, PathBuf::new())?;
+        drop(self.edit_config(id, |config| config.ignore_patterns = patterns).await?);
+        // Offers us again what the old patterns kept out of the cloud
+        native::call_async::<bool>(json!({ "kind": "retry_excluded", "id": id })).await?;
+        Ok(())
     }
+
+    async fn edit_config(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut DriveConfig) + Send + 'static,
+    ) -> Result<DomainStore> {
+        ensure!(
+            self.configurations()?.iter().any(|config| config.id == id),
+            "Unknown drive"
+        );
+        let directory = self.directory.clone();
+        let domain = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let store = DomainStore::open(&directory, &domain, &CancellationToken::new())?;
+            let mut config = store.config()?;
+            edit(&mut config);
+            store.save_config(&config)?;
+            Ok(store)
+        })
+        .await?
+    }
+
+    pub async fn set_virtual_files(&self, id: &str, enabled: bool) -> Result<()> {
+        let store = self
+            .edit_config(id, move |config| config.disable_virtual_files = !enabled)
+            .await?;
+        // Opening a session applies the new setting to the items that macOS knows about
+        crate::backend::execute(store, crate::Operation::Anchor, Arc::default()).await?;
+        native::call_async::<bool>(json!({ "kind": "signal", "id": id })).await?;
+        Ok(())
+    }
+
+    /// The extension reads it before every download.
+    pub async fn set_max_downloads(&self, id: &str, count: usize) -> Result<()> {
+        drop(self.edit_config(id, move |config| config.max_downloads = Some(count)).await?);
+        Ok(())
+    }
+
     pub async fn shutdown(&self) {
         self.notification_stop.cancel();
         self.watchers.lock().await.clear();
@@ -483,7 +556,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn popup_history_only_includes_file_uploads() {
+    async fn popup_history_only_includes_file_transfers() {
         let directory = tempfile::tempdir().unwrap();
         let domain = uuid::Uuid::new_v4().to_string();
         let store = DomainStore::open(directory.path(), &domain, &CancellationToken::new()).unwrap();
@@ -494,6 +567,10 @@ mod tests {
             &crate::Operation::Create { request_id:"local".into(), parent:"root".into(), name:"upload.txt".into(), folder:false, contents:Some(source) }).unwrap().unwrap();
         upload.finish(&Ok(json!({"id":"0:file"}))).unwrap();
         drop(upload);
+        let mut download = crate::activity::Activity::start(directory.path(), &domain, &uuid::Uuid::new_v4().to_string(),
+            &crate::Operation::Fetch { id: "0:file".into(), version: None, destination: directory.path().join("download") }).unwrap().unwrap();
+        download.finish(&Ok(json!({"id":"0:file"}))).unwrap();
+        drop(download);
         let mut refresh = crate::activity::Activity::start(directory.path(), &domain, &uuid::Uuid::new_v4().to_string(),
             &crate::Operation::Reconcile).unwrap().unwrap();
         refresh.finish(&Ok(json!({}))).unwrap();
@@ -501,10 +578,12 @@ mod tests {
         let manager = DriveManager {
             directory: directory.path().into(), events: Arc::new(EventBroadcaster::new(8)),
             unavailable: Mutex::default(), watchers: Mutex::default(), notification_stop: CancellationToken::new(),
+            storage: Arc::default(),
         };
         let summary = manager.get_status_summary(None).await.unwrap();
-        assert_eq!(summary.finished_tasks.len(), 1);
-        assert_eq!(summary.finished_tasks[0].task_type, "upload");
+        let mut kinds: Vec<_> = summary.finished_tasks.iter().map(|task| task.task_type.as_str()).collect();
+        kinds.sort();
+        assert_eq!(kinds, ["download", "upload"]);
     }
 
     #[tokio::test]
@@ -531,6 +610,7 @@ mod tests {
             unavailable: Mutex::default(),
             watchers: Mutex::default(),
             notification_stop: CancellationToken::new(),
+            storage: Arc::default(),
         };
         for _ in 0..2 {
             manager

@@ -31,17 +31,17 @@
     },
     "activity": {
       "upload": "Uploaded to server",
-      "download": "Downloaded; handed to macOS",
+      "download": "Downloaded",
       "create_folder": "Folder created on server",
       "metadata": "Remote metadata updated",
       "delete": "Remote deletion acknowledged",
       "reconcile": "Remote metadata refreshed",
       "conflict_resolution": "Conflict decision handed to macOS",
-      "uploadIdle": "No files are currently uploading"
+      "idle": "No files are being uploaded or downloaded"
     },
     "managedLocation": "macOS manages the sync location. Your drive will appear in Finder under Locations.",
     "systemManaged": "Managed by Finder",
-    "finderStatus": "This window shows file uploads. Finder manages downloads and other synchronization activity.",
+    "finderStatus": "This window shows uploads, downloads and deletions. Finder manages other synchronization activity.",
     "unavailable": "File Provider unavailable",
     "needsEnablement": "Waiting for extension approval",
     "setupTitle": "Enable Finder integration",
@@ -55,7 +55,8 @@
     "providerDisconnected": "macOS has disconnected this drive. This is different from disabling the extension. Check Finder for an error message, then try again.",
     "openFinder": "Open in Finder",
     "removeDriveConfirm": "Disconnect \"{{name}}\"? macOS will preserve downloaded files, including pending local edits. Online-only files remain on the server.",
-    "limitations": "Experimental macOS support: remote changes arrive through SSE while the app or extension is running. Ignore rules are unavailable. The popup records provider transfers; Finder controls final application. Combined changes run in steps; failures trigger rollback, and incomplete rollback is reported in Finder."
+    "ignorePatternsNote": "The patterns above only apply to new files: what is already in Cloudreve keeps syncing.",
+    "limitations": "Experimental macOS support: remote changes arrive through SSE while the app or extension is running. The popup records provider transfers; Finder controls final application. Combined changes run in steps; failures trigger rollback, and incomplete rollback is reported in Finder."
   },
   "addDrive": {
     "title": "Add Drive",
@@ -105,7 +106,9 @@
     "syncingStatus": "Syncing {{count}} file(s)...",
     "upToDate": "Your files are up to date.",
     "waiting": "Waiting...",
-    "processing": "Processing..."
+    "processing": "Processing...",
+    "deleted": "Deleted",
+    "removedFromCloud": "Removed from Cloudreve, kept on this device"
   },
   "settings": {
     "title": "Settings",
@@ -142,15 +145,30 @@
     "reauthorize": "Reauthorize",
     "deleteDrive": "Delete",
     "deleteDriveConfirm": "Are you sure you want to delete \"{{name}}\"?",
+    "virtualFiles": "Virtual files",
+    "virtualFilesDescription": "Files are downloaded when you open them. Turn off to keep everything on this device.",
+    "maxDownloads": "Downloads at once",
+    "maxDownloadsDescription": "How many files are downloaded at the same time. More is usually faster, but puts more load on your server and connection.",
+    "virtualFilesDisableConfirm": "Turn off virtual files for \"{{name}}\"? The whole drive will be downloaded to this device, and changes will be downloaded automatically. Make sure you have enough disk space.",
+    "chooseFolders": "Choose folders",
+    "chooseFoldersDescription": "Unticked folders stay in the cloud and are removed from this PC. New folders are synced unless you untick them.",
+    "syncAnotherFolder": "Sync another folder",
+    "syncAnotherFolderDescription": "Pick a cloud folder and where to keep it on this PC. External drives work too if they are formatted as NTFS.",
+    "cloudFolder": "Cloud folder",
+    "allFiles": "All files",
+    "noFolders": "No folders",
+    "startSync": "Start syncing",
+    "disconnectedDescription": "The folder on this PC can't be found. If it is on an external drive, plug it in and syncing continues by itself.",
     "ignorePatterns": "Ignore Patterns",
     "ignorePatternsTitle": "Edit Ignore Patterns",
-    "ignorePatternsDescription": "Enter gitignore-style patterns, one per line. Matching files will not be synced.",
+    "ignorePatternsDescription": "Enter gitignore-style patterns, one per line. Matching files will not be synced. You can also put a .ignore or .cloudreveignore file in any folder to apply rules there. Adding one deletes the matching files from Cloudreve and keeps them on this device. A blank one ignores the whole folder.",
     "ignorePatternsPlaceholder": "*.log\nnode_modules\n*.tmp",
     "ignorePatternsError": "Invalid patterns: {{message}}",
     "save": "Save",
     "cancel": "Cancel",
     "driveStatus": {
       "active": "Active",
+      "disconnected": "Folder not found",
       "eventPushLost": "Real time event push lost",
       "credentialExpired": "Credential Expired"
     }

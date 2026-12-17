@@ -679,7 +679,10 @@ impl LocalFileInfo {
         // Close the handle after use
         unsafe { let _ = FindClose(handle); };
 
-        let pin_state = if find_data.dwFileAttributes & FILE_ATTRIBUTE_PINNED.0 != 0 {
+        let excluded = FILE_ATTRIBUTE_PINNED.0 | FILE_ATTRIBUTE_UNPINNED.0;
+        let pin_state = if find_data.dwFileAttributes & excluded == excluded {
+            PinState::Excluded
+        } else if find_data.dwFileAttributes & FILE_ATTRIBUTE_PINNED.0 != 0 {
             PinState::Pinned
         } else if find_data.dwFileAttributes & FILE_ATTRIBUTE_UNPINNED.0 != 0 {
             PinState::Unpinned
@@ -1100,6 +1103,14 @@ impl Placeholder {
         }?;
 
         Ok(self)
+    }
+
+    /// Turns the placeholder back into a regular file or folder. Needs an exclusive handle with
+    /// write access.
+    ///
+    /// See also [CfRevertPlaceholder](https://learn.microsoft.com/en-us/windows/win32/api/cfapi/nf-cfapi-cfrevertplaceholder).
+    pub fn revert(&mut self) -> core::Result<()> {
+        unsafe { CfRevertPlaceholder(self.handle.handle, CloudFilters::CF_REVERT_FLAG_NONE, None) }
     }
 
     /// Gets various characteristics of the placeholder.

@@ -5,12 +5,14 @@ use crate::cfapi::root::{
 use crate::drive::callback::CallbackHandler;
 use crate::drive::commands::ManagerCommand;
 use crate::drive::commands::MountCommand;
+use crate::drive::eject::EjectWatch;
 use crate::drive::event_blocker::EventBlocker;
 use crate::drive::ignore::IgnoreMatcher;
 use crate::drive::sync::group_fs_events;
 use crate::drive::utils::recycle_bin_url;
-use crate::inventory::{DrivePropsUpdate, InventoryDb, TaskRecord};
-use crate::tasks::{TaskProgress, TaskQueue, TaskQueueConfig};
+use crate::drive::sync::SyncMode;
+use crate::inventory::{DrivePropsUpdate, InventoryDb, TaskRecord, TaskStatus, TaskUpdate};
+use crate::tasks::{TaskKind, TaskProgress, TaskQueue, TaskQueueConfig};
 use crate::utils::toast;
 use ::serde::{Deserialize, Serialize};
 use anyhow::{Context, Result};
@@ -19,14 +21,16 @@ use cloudreve_api::{Client, ClientConfig, models::user::Token};
 use notify_debouncer_full::notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, new_debouncer};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::spawn;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 use windows::Storage::Provider::StorageProviderSyncRootManager;
 pub use super::config::{Credentials, DriveConfig};
@@ -102,7 +106,7 @@ pub struct Mount {
     processor_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     props_refresh_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     remote_event_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
-    manager_command_tx: mpsc::UnboundedSender<ManagerCommand>,
+    pub(crate) manager_command_tx: mpsc::UnboundedSender<ManagerCommand>,
     fs_watcher: Mutex<Option<FsWatcher>>,
     pub(crate) sync_lock: Mutex<()>,
     pub cr_client: Arc<Client>,
@@ -114,6 +118,10 @@ pub struct Mount {
     pub ignore_matcher: RwLock<IgnoreMatcher>,
     /// Status flags for the mount (credential expired, event push subscribed, etc.)
     status_flags: Mutex<MountStatusFlags>,
+    /// Excluded folders that this app deleted here, and when it finished
+    pub(crate) removed_here: std::sync::Mutex<HashMap<PathBuf, Option<Instant>>>,
+    eject_watch: Option<EjectWatch>,
+    stopped: CancellationToken,
 }
 
 impl Mount {
@@ -185,7 +193,7 @@ impl Mount {
 
         // Parse ignore patterns from config
         let sync_path = config.sync_path.clone();
-        let ignore_matcher = match IgnoreMatcher::new(&config.ignore_patterns, sync_path.clone()) {
+        let mut ignore_matcher = match IgnoreMatcher::new(&config.ignore_patterns, sync_path.clone()) {
             Ok(matcher) => {
                 if !matcher.is_empty() {
                     tracing::info!(
@@ -207,6 +215,7 @@ impl Mount {
                 IgnoreMatcher::empty(sync_path)
             }
         };
+        ignore_matcher.set_excluded(&config.excluded_folders);
 
         Self {
             config: Arc::new(RwLock::new(config)),
@@ -226,6 +235,9 @@ impl Mount {
             event_blocker: EventBlocker::new(),
             ignore_matcher: RwLock::new(ignore_matcher),
             status_flags: Mutex::new(MountStatusFlags::new()),
+            removed_here: Default::default(),
+            eject_watch: None,
+            stopped: CancellationToken::new(),
         }
     }
 
@@ -282,11 +294,47 @@ impl Mount {
     /// # Errors
     /// Returns an error if any pattern is invalid
     pub async fn update_ignore_patterns(&self, patterns: Vec<String>) -> Result<()> {
-        let sync_path = self.config.read().await.sync_path.clone();
-        let new_matcher = IgnoreMatcher::new(&patterns, sync_path)?;
-        self.config.write().await.ignore_patterns = patterns;
+        let mut config = self.config.write().await;
+        let mut new_matcher = IgnoreMatcher::new(&patterns, config.sync_path.clone())?;
+        new_matcher.set_excluded(&config.excluded_folders);
+        config.ignore_patterns = patterns;
         *self.ignore_matcher.write().await = new_matcher;
         Ok(())
+    }
+
+    /// Turn virtual files on or off for this drive.
+    ///
+    /// Turning them off downloads the whole drive. Turning them back on stops the downloads that
+    /// have not started yet, and leaves the files that are already on disk.
+    pub async fn set_virtual_files(&self, enabled: bool) -> Result<()> {
+        let sync_path = {
+            let mut config = self.config.write().await;
+            config.disable_virtual_files = !enabled;
+            config.sync_path.clone()
+        };
+        if enabled {
+            for task in self.task_queue.list_active_tasks()? {
+                if task.status == TaskStatus::Pending
+                    && task.task_type == TaskKind::Download.as_str()
+                {
+                    self.inventory.update_task(
+                        &task.id,
+                        TaskUpdate {
+                            status: Some(TaskStatus::Cancelled),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+            }
+        }
+        // Also queues again the cancelled downloads that pinned files still need
+        self.command_tx
+            .send(MountCommand::Sync {
+                local_paths: vec![sync_path],
+                mode: SyncMode::FullHierarchy,
+                user_initiated: false,
+            })
+            .context("failed to send sync command")
     }
 
     /// Get a copy of the current status flags
@@ -368,7 +416,7 @@ impl Mount {
         let sync_root_id = config.sync_root_id.as_ref().unwrap();
 
         // Register sync root if not registered
-        if !sync_root_id.is_registered()? {
+        if !sync_root_id.is_registered()? && !sync_root_id.is_registered_at(&config.sync_path) {
             tracing::info!(target: "drive::mounts", id = %self.id, "Registering sync root");
             let mut sync_root_info = SyncRootInfo::default();
             sync_root_info.set_display_name(config.name.clone());
@@ -410,6 +458,20 @@ impl Mount {
 
         self.connection = Some(connection);
         self.start_fs_watcher().await?;
+        let (manager, drive_id) = (self.manager_command_tx.clone(), self.id.clone());
+        match EjectWatch::new(&config.sync_path, move || {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let drive_id = drive_id.clone();
+            if manager.send(ManagerCommand::LetGo { drive_id, done: done_tx }).is_ok() {
+                let _ = done_rx.recv_timeout(Duration::from_secs(10));
+            }
+        }) {
+            Ok(watch) => self.eject_watch = Some(watch),
+            Err(e) => tracing::warn!(target: "drive::mounts", id = %self.id, error = %e, "The disk can only be ejected while the app is closed"),
+        }
+        if let Err(e) = self.task_queue.resume_incomplete_tasks().await {
+            tracing::warn!(target: "drive::mounts", id = %self.id, error = %e, "Failed to resume unfinished tasks");
+        }
         Ok(())
     }
 
@@ -561,7 +623,10 @@ impl Mount {
                     let s_clone = s.clone();
                     let mount_id_clone = mount_id.clone();
                     spawn(async move {
-                        let result = s_clone.fetch_data(path, ticket, range).await;
+                        let result = tokio::select! {
+                            result = s_clone.fetch_data(path, ticket, range) => result,
+                            _ = s_clone.stopped.cancelled() => Err(anyhow::anyhow!("Sync was stopped")),
+                        };
                         if let Err(e) = result {
                             tracing::error!(target: "drive::mounts", id = %mount_id_clone, error = ?e, "Failed to fetch data");
                             let _ = response.send(Err(e));
@@ -598,11 +663,7 @@ impl Mount {
     }
 
     pub async fn delete(&self) -> Result<()> {
-        self.shutdown().await;
-        if let Some(ref connection) = self.connection {
-            connection.disconnect().context("faield to disconnect sync root")?;
-        }
-        self.task_queue.shutdown().await;
+        self.stop().await;
         if let Some(sync_root_id) = self.config.read().await.sync_root_id.as_ref() {
             if let Err(e) = sync_root_id.unregister() {
                 tracing::warn!(target: "drive::mounts", id=%self.id, error=%e, "Failed to unregister sync root");
@@ -614,6 +675,36 @@ impl Mount {
         }
 
         Ok(())
+    }
+
+    /// Stops syncing and closes everything in the sync folder, which may already be gone.
+    pub async fn stop(&self) {
+        // Also ends running downloads, or Windows keeps their files open and waits a minute for data
+        self.stopped.cancel();
+        self.shutdown().await;
+        self.task_queue.shutdown().await;
+        // Closing the connection to a disk that was pulled out fails, and makes Windows refuse a new
+        // one when it is back
+        if let Some(ref connection) = self.connection
+            && !self.disk_was_pulled()
+        {
+            let started = Instant::now();
+            while connection.is_busy() && started.elapsed() < Duration::from_secs(5) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if let Err(e) = connection.disconnect() {
+                tracing::warn!(target: "drive::mounts", id = %self.id, error = %e, "Failed to disconnect sync root");
+            }
+        }
+    }
+
+    pub(crate) fn disk_was_pulled(&self) -> bool {
+        self.eject_watch.as_ref().is_some_and(EjectWatch::disk_was_pulled)
+    }
+
+    /// Syncs that were already running when [`Self::stop`] was called must not go on.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.is_cancelled()
     }
 
     pub async fn shutdown(&self) {
@@ -771,10 +862,11 @@ fn resolve_task_queue_config(config: &DriveConfig) -> TaskQueueConfig {
         .get("task_queue_max_concurrency")
         .and_then(|value| value.as_u64())
         .map(|value| value as usize)
-        .filter(|value| *value > 0)
-        .unwrap_or(2);
+        .filter(|value| *value > 0);
+    let default = TaskQueueConfig::default();
 
     TaskQueueConfig {
-        max_concurrent: concurrency,
+        max_concurrent: concurrency.unwrap_or(default.max_concurrent),
+        max_downloads: config.max_downloads(),
     }
 }

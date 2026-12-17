@@ -14,6 +14,8 @@ import {
   CloudUpload as UploadIcon,
   CloudDownload as DownloadIcon,
   Sync as SyncIcon,
+  Delete as DeleteIcon,
+  CloudOff as CloudOffIcon,
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
 import TimeAgo from "react-timeago";
@@ -39,6 +41,10 @@ export default function TaskItem({ task, isActive = false, conflictIds = [] }: T
   const isUpload = task.task_type === "upload";
   const fileName = getFileName(task.local_path);
   const parentFolderName = getParentFolderName(task.local_path);
+  const deletedLabel = {
+    delete: t("popup.deleted", "Deleted"),
+    remove_from_cloud: t("popup.removedFromCloud", "Removed from Cloudreve, kept on this device"),
+  }[task.task_type];
   const isFailed = task.status === "Failed" || (isMacOS && task.status === "Cancelled");
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -61,7 +67,11 @@ export default function TaskItem({ task, isActive = false, conflictIds = [] }: T
       if (isMacOS) {
         await invoke("reveal_provider_item", { driveId: task.drive_id, itemId: task.custom_state?.item_id });
       } else {
-        await invoke("show_file_in_explorer", { path: task.local_path });
+        // A deleted file is gone, so show the folder it was in
+        const path = task.task_type === "delete"
+          ? task.local_path.replace(/[/\\][^/\\]*$/, "")
+          : task.local_path;
+        await invoke("show_file_in_explorer", { path });
       }
     } catch (error) { setActionError(String(error)); }
   };
@@ -83,6 +93,11 @@ export default function TaskItem({ task, isActive = false, conflictIds = [] }: T
     }
     switch (task.status) {
       case "Completed":
+        if (deletedLabel) {
+          return task.task_type === "delete"
+            ? <DeleteIcon sx={{ fontSize: 14 }} color="action" />
+            : <CloudOffIcon sx={{ fontSize: 14 }} color="action" />;
+        }
         return <CheckCircleIcon sx={{ fontSize: 14 }} color="success" />;
       case "Failed":
       case "Cancelled":
@@ -93,7 +108,7 @@ export default function TaskItem({ task, isActive = false, conflictIds = [] }: T
   };
 
   const getSecondaryText = () => {
-    if (isMacOS && task.status === "Completed") return t(`macOS.activity.${task.task_type}`);
+    if (isMacOS && task.status === "Completed" && !deletedLabel) return t(`macOS.activity.${task.task_type}`);
     if (isMacOS && isActive && task.status === "Pending") return t("popup.waiting");
     if (isActive && liveProgress) {
       const processed = formatBytes(liveProgress.processed_bytes ?? 0);
@@ -160,6 +175,7 @@ export default function TaskItem({ task, isActive = false, conflictIds = [] }: T
               </Typography>
             ) : (
               <Typography variant="caption" color="text.secondary" component="span">
+                {deletedLabel && `${deletedLabel} · `}
                 {secondaryText ?? (
                   <TimeAgo
                     date={task.updated_at * 1000}
@@ -171,7 +187,7 @@ export default function TaskItem({ task, isActive = false, conflictIds = [] }: T
             {isMacOS && task.custom_state?.conflict_id && conflictIds.includes(task.custom_state.conflict_id) && (
               <Button size="small" onClick={resolveConflict}>{t("macOS.conflicts.resolve")}</Button>
             )}
-            {!isActive && (!isMacOS || task.custom_state?.item_id) && (
+            {!isActive && (!isMacOS || (task.custom_state?.item_id && !deletedLabel)) && (
               <>
                 <Typography variant="caption" color="text.secondary" component="span">
                   {" · "}

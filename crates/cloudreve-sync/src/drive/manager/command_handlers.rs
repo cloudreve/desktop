@@ -18,6 +18,7 @@ impl DriveManager {
                 Self::process_commands(manager, command_rx).await;
             });
             *self.processor_handle.lock().await = Some(handle);
+            *self.watch_handle.lock().await = Some(tokio::spawn(self.clone().watch_folders()));
         }
     }
 
@@ -139,6 +140,11 @@ impl DriveManager {
                         if let Err(e) = result {
                             tracing::error!(target: "drive::manager", syncroot_id = %syncroot_id, error = %e, "Failed to open storage details URL");
                         }
+                    });
+                }
+                ManagerCommand::LetGo { drive_id, done } => {
+                    spawn(async move {
+                        manager.let_go(&drive_id, done).await;
                     });
                 }
                 ManagerCommand::OpenSyncStatusWindow => {

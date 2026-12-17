@@ -19,8 +19,7 @@ use std::{
 
 fn same_version(left: &Item, right: &Item) -> bool {
     left.id == right.id
-        && left.content_version == right.content_version
-        && left.metadata_version == right.metadata_version
+        && left.check_version(&right.content_version, &right.metadata_version).is_ok()
 }
 
 fn same_contents_and_location(left: &Item, right: &Item) -> bool {

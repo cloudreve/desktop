@@ -97,7 +97,7 @@
                 <key>LocalizedTitle</key><dict><key>NSStringFormat</key><string>Shared</string></dict>
             </dict>
         </array>
-        <key>NSExtensionFileProviderDownloadPipelineDepth</key><integer>1</integer>
+        <key>NSExtensionFileProviderDownloadPipelineDepth</key><integer>16</integer>
         <key>NSExtensionFileProviderUploadPipelineDepth</key><integer>1</integer>
     </dict>
 </dict>

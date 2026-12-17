@@ -46,7 +46,9 @@
     "syncingStatus": "Sincronizando {{count}} archivo(s)...",
     "upToDate": "Sus archivos están actualizados.",
     "waiting": "Esperando...",
-    "processing": "Procesando..."
+    "processing": "Procesando...",
+    "deleted": "Eliminado",
+    "removedFromCloud": "Eliminado de Cloudreve, conservado en este dispositivo"
   },
   "settings": {
     "title": "Configuración",
@@ -83,15 +85,30 @@
     "reauthorize": "Reautorizar",
     "deleteDrive": "Eliminar",
     "deleteDriveConfirm": "¿Está seguro de que desea eliminar \"{{name}}\"?",
+    "virtualFiles": "Archivos virtuales",
+    "virtualFilesDescription": "Los archivos se descargan al abrirlos. Desactívelo para conservar todo en este dispositivo.",
+    "maxDownloads": "Descargas simultáneas",
+    "maxDownloadsDescription": "Cuántos archivos se descargan a la vez. Más suele ser más rápido, pero carga más el servidor y la conexión.",
+    "virtualFilesDisableConfirm": "¿Desactivar los archivos virtuales de \"{{name}}\"? Se descargará toda la unidad en este dispositivo y los cambios se descargarán automáticamente. Asegúrese de tener suficiente espacio en disco.",
+    "chooseFolders": "Elegir carpetas",
+    "chooseFoldersDescription": "Las carpetas sin marcar permanecen en la nube y se quitan de este PC. Las carpetas nuevas se sincronizan salvo que las desmarque.",
+    "syncAnotherFolder": "Sincronizar otra carpeta",
+    "syncAnotherFolderDescription": "Elija una carpeta de la nube y dónde guardarla en este PC. Las unidades externas también sirven si tienen formato NTFS.",
+    "cloudFolder": "Carpeta de la nube",
+    "allFiles": "Todos los archivos",
+    "noFolders": "Sin carpetas",
+    "startSync": "Empezar a sincronizar",
+    "disconnectedDescription": "No se encuentra la carpeta en este PC. Si está en una unidad externa, conéctela y la sincronización continuará sola.",
     "ignorePatterns": "Patrones de exclusión",
     "ignorePatternsTitle": "Editar patrones de exclusión",
-    "ignorePatternsDescription": "Ingrese patrones estilo gitignore, uno por línea. Los archivos que coincidan no se sincronizarán.",
+    "ignorePatternsDescription": "Ingrese patrones estilo gitignore, uno por línea. Los archivos que coincidan no se sincronizarán. También puede colocar un archivo .ignore o .cloudreveignore en cualquier carpeta para aplicar reglas en ella. Al añadirlo, los archivos que coincidan se eliminan de Cloudreve y se conservan en este dispositivo. Un archivo vacío ignora toda la carpeta.",
     "ignorePatternsPlaceholder": "*.log\nnode_modules\n*.tmp",
     "ignorePatternsError": "Patrones no válidos: {{message}}",
     "save": "Guardar",
     "cancel": "Cancelar",
     "driveStatus": {
       "active": "Activo",
+      "disconnected": "Carpeta no encontrada",
       "eventPushLost": "Pérdida de notificaciones en tiempo real",
       "credentialExpired": "Credenciales expiradas"
     }

@@ -845,6 +845,7 @@ dependencies = [
  "flagset",
  "futures",
  "globset",
+ "ignore",
  "image",
  "libsqlite3-sys",
  "memoffset 0.9.1",

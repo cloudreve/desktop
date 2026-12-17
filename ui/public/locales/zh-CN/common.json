@@ -31,17 +31,17 @@
     },
     "activity": {
       "upload": "已上传至服务器",
-      "download": "已下载，已交给 macOS",
+      "download": "已下载",
       "create_folder": "已在服务器创建文件夹",
       "metadata": "已更新远端元数据",
       "delete": "服务器已确认删除",
       "reconcile": "已刷新远端元数据",
       "conflict_resolution": "冲突处理结果已交给 macOS",
-      "uploadIdle": "当前没有正在上传的文件"
+      "idle": "当前没有正在上传或下载的文件"
     },
     "managedLocation": "同步位置由 macOS 管理，网盘将显示在 Finder 的「位置」中。",
     "systemManaged": "由 Finder 管理",
-    "finderStatus": "此窗口仅显示文件上传。下载及其他同步活动由 Finder 管理。",
+    "finderStatus": "此窗口显示上传、下载和删除。其他同步活动由 Finder 管理。",
     "unavailable": "File Provider 不可用",
     "needsEnablement": "等待启用扩展",
     "setupTitle": "启用 Finder 集成",
@@ -55,7 +55,8 @@
     "providerDisconnected": "macOS 已断开此网盘的连接，这与关闭扩展不同。请查看 Finder 中的错误提示，然后重试。",
     "openFinder": "在 Finder 中打开",
     "removeDriveConfirm": "断开「{{name}}」的连接？macOS 将保留已下载的文件（包括待上传的本地修改）。仅在线文件仍保留在服务器上。",
-    "limitations": "macOS 支持目前为实验性：应用或扩展运行时通过 SSE 接收远端变更，暂不支持忽略规则。弹窗记录扩展的传输，最终应用由 Finder 管理。组合修改分步执行，失败时尝试撤回；撤回未完成会在 Finder 中报告错误。"
+    "ignorePatternsNote": "以上规则只对新文件生效：已在 Cloudreve 中的文件会继续同步。",
+    "limitations": "macOS 支持目前为实验性：应用或扩展运行时通过 SSE 接收远端变更。弹窗记录扩展的传输，最终应用由 Finder 管理。组合修改分步执行，失败时尝试撤回；撤回未完成会在 Finder 中报告错误。"
   },
   "addDrive": {
     "title": "添加网盘",
@@ -105,7 +106,9 @@
     "syncingStatus": "正在同步 {{count}} 个文件...",
     "upToDate": "文件已是最新。",
     "waiting": "等待中...",
-    "processing": "处理中..."
+    "processing": "处理中...",
+    "deleted": "已删除",
+    "removedFromCloud": "已从 Cloudreve 移除，保留在此设备上"
   },
   "settings": {
     "title": "设置",
@@ -142,15 +145,30 @@
     "reauthorize": "重新授权",
     "deleteDrive": "删除",
     "deleteDriveConfirm": "确定要删除「{{name}}」吗？",
+    "virtualFiles": "虚拟文件",
+    "virtualFilesDescription": "文件会在打开时下载。关闭后，所有文件都会保留在此设备上。",
+    "maxDownloads": "同时下载数",
+    "maxDownloadsDescription": "同时下载的文件数量。数量越多通常越快，但会增加服务器和网络的负担。",
+    "virtualFilesDisableConfirm": "要关闭「{{name}}」的虚拟文件吗？整个网盘将下载到此设备，之后的更改也会自动下载。请确保磁盘空间充足。",
+    "chooseFolders": "选择文件夹",
+    "chooseFoldersDescription": "未勾选的文件夹会保留在云端，并从此电脑中移除。新文件夹会自动同步，除非您取消勾选。",
+    "syncAnotherFolder": "同步其他文件夹",
+    "syncAnotherFolderDescription": "选择一个云端文件夹以及它在此电脑上的位置。NTFS 格式的外接硬盘也可以使用。",
+    "cloudFolder": "云端文件夹",
+    "allFiles": "所有文件",
+    "noFolders": "没有文件夹",
+    "startSync": "开始同步",
+    "disconnectedDescription": "找不到此电脑上的文件夹。如果它在外接硬盘上，接上后会自动继续同步。",
     "ignorePatterns": "忽略规则",
     "ignorePatternsTitle": "编辑忽略规则",
-    "ignorePatternsDescription": "输入 gitignore 风格的匹配规则，每行一条。匹配的文件将不会被同步。",
+    "ignorePatternsDescription": "输入 gitignore 风格的匹配规则，每行一条。匹配的文件将不会被同步。你也可以在任意文件夹中放置 .ignore 或 .cloudreveignore 文件，使规则在该文件夹内生效。添加后，匹配的文件会从 Cloudreve 中删除，并保留在此设备上。空文件会忽略整个文件夹。",
     "ignorePatternsPlaceholder": "*.log\nnode_modules\n*.tmp",
     "ignorePatternsError": "规则无效：{{message}}",
     "save": "保存",
     "cancel": "取消",
     "driveStatus": {
       "active": "活跃",
+      "disconnected": "找不到文件夹",
       "eventPushLost": "实时事件推送丢失",
       "credentialExpired": "凭证已过期"
     }

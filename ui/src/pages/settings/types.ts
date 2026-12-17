@@ -10,9 +10,11 @@ export interface DriveInfo {
   remote_path: string
   status: DriveStatus;
   capacity?: CapacitySummary;
+  virtual_files: boolean;
+  max_downloads: number;
 }
 
-export type DriveStatus = "active" | "event_push_lost" | "credential_expired" | "system_managed" | "unavailable" | "needs_enablement";
+export type DriveStatus = "active" | "event_push_lost" | "credential_expired" | "disconnected" | "system_managed" | "unavailable" | "needs_enablement";
 
 export interface CapacitySummary {
   total: number;

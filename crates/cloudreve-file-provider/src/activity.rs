@@ -161,6 +161,9 @@ impl Activity {
                 if value.get("resolution").is_some() {
                     self.record.task_type = "conflict_resolution".into();
                 }
+                if value.get("kept_on_device").is_some() {
+                    self.record.task_type = "remove_from_cloud".into();
+                }
                 self.record.progress = 1.0;
                 self.record.processed_bytes = self.record.total_bytes;
                 if let Some(custom) = &mut self.record.custom_state
@@ -171,6 +174,11 @@ impl Activity {
             }
             Err(error) => {
                 let error = ProviderError::from_error(error);
+                if error.code == "excluded" {
+                    std::fs::remove_file(&self.path)?;
+                    std::fs::remove_file(self.path.with_extension("lock"))?;
+                    return Ok(());
+                }
                 self.record.status = if error.code == "cancelled" {
                     TaskStatus::Cancelled
                 } else {
@@ -185,6 +193,32 @@ impl Activity {
         }
         atomic_write(&self.path, &self.record)
     }
+}
+
+pub(crate) fn record_deletion(directory: &Path, domain: &str, path: &str) -> Result<()> {
+    let directory = directory.join("activity");
+    private_dir(&directory)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    private_file(&directory.join(format!("{id}.lock")))?;
+    let now = chrono::Utc::now().timestamp();
+    atomic_write(
+        &directory.join(format!("{id}.json")),
+        &TaskRecord {
+            id: id.clone(),
+            drive_id: domain.into(),
+            task_type: "delete".into(),
+            local_path: path.into(),
+            status: TaskStatus::Completed,
+            progress: 1.0,
+            total_bytes: 0,
+            processed_bytes: 0,
+            priority: 0,
+            custom_state: None,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
 }
 
 pub(crate) fn recent(directory: &Path) -> Result<(Vec<TaskWithProgress>, Vec<TaskRecord>)> {
@@ -209,13 +243,11 @@ pub(crate) fn recent(directory: &Path) -> Result<(Vec<TaskWithProgress>, Vec<Tas
                     // The writer may have committed completion after our first read.
                     record = read_json(&path)?;
                     if matches!(record.status, TaskStatus::Running | TaskStatus::Pending) {
-                        record.status = TaskStatus::Failed;
-                        record.error = Some(
-                            "The File Provider operation was interrupted; macOS may retry it."
-                                .into(),
-                        );
-                        record.updated_at = chrono::Utc::now().timestamp();
-                        atomic_write(&path, &record)?;
+                        // Interrupted, for example by a restart. macOS starts it again by itself,
+                        // which adds a new entry, so this one did not fail.
+                        std::fs::remove_file(&path)?;
+                        std::fs::remove_file(path.with_extension("lock"))?;
+                        continue;
                     }
                 }
 
@@ -310,8 +342,8 @@ mod tests {
         )
         .unwrap();
         drop(interrupted);
-        let (_, finished) = recent(&domain_store.directory).unwrap();
-        assert!(finished.iter().any(|task| task.status == TaskStatus::Failed
-            && task.error.as_ref().unwrap().contains("interrupted")));
+        let (active, finished) = recent(&domain_store.directory).unwrap();
+        assert!(active.is_empty());
+        assert_eq!(finished.len(), 1);
     }
 }

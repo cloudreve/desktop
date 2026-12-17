@@ -5,14 +5,14 @@ import OSLog
 final class Enumerator: NSObject, NSFileProviderEnumerator {
     private let backend: Backend
     private let container: String
+    private let onItems: ([RemoteItem]) -> Void
     private let queue = DispatchQueue(label: "org.cloudreve.file-provider.enumerator")
-    private var pageItems: [RemoteItem]?
-    private var pageToken = UUID().uuidString
     private var progress: Progress?
     private var invalidated = false
 
-    init(backend: Backend, container: NSFileProviderItemIdentifier) {
+    init(backend: Backend, container: NSFileProviderItemIdentifier, onItems: @escaping ([RemoteItem]) -> Void) {
         self.backend = backend
+        self.onItems = onItems
         self.container = backendIdentifier(container)
     }
 
@@ -20,47 +20,38 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
         queue.async {
             self.invalidated = true
             self.progress?.cancel()
-            self.pageItems = nil
         }
     }
 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         queue.async {
             guard !self.invalidated else { observer.finishEnumeratingWithError(CocoaError(.userCancelled)); return }
-            let sortedByDate = page.rawValue == NSFileProviderPage.initialPageSortedByDate as Data
-            if page.rawValue == NSFileProviderPage.initialPageSortedByName as Data || sortedByDate {
-                self.progress = self.backend.perform(["kind": "enumerate", "container": self.container]) { (result: Result<EnumerationResult, Error>) in
-                    self.queue.async {
-                        switch result {
-                        case .success(let value):
-                            self.pageItems = value.items.sorted {
-                                sortedByDate ? $0.modified > $1.modified :
-                                    $0.name.localizedStandardCompare($1.name) == .orderedAscending
-                            }
-                            self.pageToken = UUID().uuidString
-                            self.sendPage(observer, offset: 0)
-                        case .failure(let error): observer.finishEnumeratingWithError(error)
+            guard let page = EnumerationPage(page) else {
+                observer.finishEnumeratingWithError(NSFileProviderError(.pageExpired)); return
+            }
+            self.progress = self.backend.perform(["kind": "enumerate", "container": self.container]) { (result: Result<EnumerationResult, Error>) in
+                self.queue.async {
+                    switch result {
+                    case .success(let value):
+                        guard !self.invalidated, page.anchor == nil || page.anchor == value.anchor,
+                              page.offset <= value.items.count else {
+                            observer.finishEnumeratingWithError(NSFileProviderError(.pageExpired)); return
                         }
+                        let items = value.items.sorted {
+                            let order = page.byDate ? $1.modified.compare($0.modified) : $0.name.localizedStandardCompare($1.name)
+                            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+                        }
+                        // Every page lists the folder again, so send few. macOS allows 100 times its suggestion.
+                        let end = min(page.offset + (observer.suggestedPageSize ?? 200) * 50, items.count)
+                        observer.didEnumerate(items[page.offset..<end].map(ProviderItem.init))
+                        observer.finishEnumerating(upTo: end < items.count
+                            ? EnumerationPage.data(anchor: value.anchor, offset: end, byDate: page.byDate) : nil)
+                        if page.offset == 0 { self.onItems(value.items) }
+                    case .failure(let error): observer.finishEnumeratingWithError(error)
                     }
                 }
-            } else {
-                let parts = String(decoding: page.rawValue, as: UTF8.self).split(separator: ":")
-                guard parts.count == 2, parts[0] == self.pageToken, let offset = Int(parts[1]) else {
-                    observer.finishEnumeratingWithError(NSFileProviderError(.pageExpired)); return
-                }
-                self.sendPage(observer, offset: offset)
             }
         }
-    }
-
-    private func sendPage(_ observer: NSFileProviderEnumerationObserver, offset: Int) {
-        guard !invalidated, let items = pageItems, offset >= 0, offset <= items.count else {
-            observer.finishEnumeratingWithError(NSFileProviderError(.pageExpired)); return
-        }
-        let end = min(offset + 200, items.count)
-        observer.didEnumerate(items[offset..<end].map(ProviderItem.init))
-        let next = end < items.count ? NSFileProviderPage(Data("\(pageToken):\(end)".utf8)) : nil
-        observer.finishEnumerating(upTo: next)
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
@@ -86,6 +77,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
                         observer.didUpdate(value.items.map(ProviderItem.init))
                         observer.didDeleteItems(withIdentifiers: value.deleted.map(providerIdentifier))
                         observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(Data(value.anchor.utf8)), moreComing: value.moreComing)
+                        self.onItems(value.items)
                     case .failure(let error): observer.finishEnumeratingWithError(error)
                     }
                 }

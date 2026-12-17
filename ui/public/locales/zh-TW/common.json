@@ -46,7 +46,9 @@
     "syncingStatus": "正在同步 {{count}} 個檔案...",
     "upToDate": "檔案已是最新。",
     "waiting": "等待中...",
-    "processing": "處理中..."
+    "processing": "處理中...",
+    "deleted": "已刪除",
+    "removedFromCloud": "已從 Cloudreve 移除，保留在此裝置上"
   },
   "settings": {
     "title": "設定",
@@ -83,15 +85,30 @@
     "reauthorize": "重新授權",
     "deleteDrive": "刪除",
     "deleteDriveConfirm": "確定要刪除「{{name}}」嗎？",
+    "virtualFiles": "虛擬檔案",
+    "virtualFilesDescription": "檔案會在開啟時下載。關閉後，所有檔案都會保留在此裝置上。",
+    "maxDownloads": "同時下載數",
+    "maxDownloadsDescription": "同時下載的檔案數量。數量越多通常越快，但會增加伺服器和網路的負擔。",
+    "virtualFilesDisableConfirm": "要關閉「{{name}}」的虛擬檔案嗎？整個網盤將下載到此裝置，之後的變更也會自動下載。請確認磁碟空間充足。",
+    "chooseFolders": "選擇資料夾",
+    "chooseFoldersDescription": "未勾選的資料夾會保留在雲端，並從此電腦移除。新資料夾會自動同步，除非您取消勾選。",
+    "syncAnotherFolder": "同步其他資料夾",
+    "syncAnotherFolderDescription": "選擇一個雲端資料夾以及它在此電腦上的位置。NTFS 格式的外接硬碟也可以使用。",
+    "cloudFolder": "雲端資料夾",
+    "allFiles": "所有檔案",
+    "noFolders": "沒有資料夾",
+    "startSync": "開始同步",
+    "disconnectedDescription": "找不到此電腦上的資料夾。如果它在外接硬碟上，接上後會自動繼續同步。",
     "ignorePatterns": "忽略規則",
     "ignorePatternsTitle": "編輯忽略規則",
-    "ignorePatternsDescription": "輸入 gitignore 風格的匹配規則，每行一條。符合的檔案將不會被同步。",
+    "ignorePatternsDescription": "輸入 gitignore 風格的匹配規則，每行一條。符合的檔案將不會被同步。你也可以在任意資料夾中放置 .ignore 或 .cloudreveignore 檔案，使規則在該資料夾內生效。新增後，符合的檔案會從 Cloudreve 中刪除，並保留在此裝置上。空白檔案會忽略整個資料夾。",
     "ignorePatternsPlaceholder": "*.log\nnode_modules\n*.tmp",
     "ignorePatternsError": "規則無效：{{message}}",
     "save": "儲存",
     "cancel": "取消",
     "driveStatus": {
       "active": "活躍",
+      "disconnected": "找不到資料夾",
       "eventPushLost": "即時事件推送中斷",
       "credentialExpired": "憑證已過期"
     }

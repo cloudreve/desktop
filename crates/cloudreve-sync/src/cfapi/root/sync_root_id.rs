@@ -172,6 +172,25 @@ impl SyncRootId {
         }
     }
 
+    /// Whether `path` is already this sync root. [Self::is_registered] never finds a folder inside
+    /// AppData, and registering a folder again replaces the content of downloaded files with zeros.
+    pub fn is_registered_at(&self, path: &Path) -> bool {
+        let mut info = CloudFilters::CF_SYNC_ROOT_PROVIDER_INFO::default();
+        unsafe {
+            CloudFilters::CfGetSyncRootInfoByPath(
+                &HSTRING::from(path),
+                CloudFilters::CF_SYNC_ROOT_INFO_PROVIDER,
+                &mut info as *mut _ as *mut _,
+                size_of_val(&info) as u32,
+                None,
+            )
+        }
+        .is_ok_and(|_| {
+            let name = info.ProviderName.split(|&c| c == 0).next().unwrap_or_default();
+            name == self.to_components().0.as_slice()
+        })
+    }
+
     /// Returns the sync root information for the [SyncRootId].
     pub fn info(&self) -> core::Result<SyncRootInfo> {
         StorageProviderSyncRootManager::GetSyncRootInformationForId(&self.0).map(SyncRootInfo)

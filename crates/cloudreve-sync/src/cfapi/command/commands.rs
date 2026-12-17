@@ -95,11 +95,11 @@ impl Fallible for Write<'_> {
                 TransferData: CF_OPERATION_PARAMETERS_0_6 {
                     Flags: CloudFilters::CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
                     CompletionStatus: error_kind.into(),
-                    // TODO: SAME HERE AS BELOW?
-                    Buffer: [0; 1].as_mut_ptr() as *mut _,
+                    Buffer: ptr::null(),
+                    // The whole file (CF_EOF). Windows rejects an empty range, and then keeps the
+                    // program that opened the file waiting for 60 seconds.
                     Offset: 0,
-                    // TODO: DOES THIS HAVE TO BE DEFINED?
-                    Length: 0,
+                    Length: -1,
                 },
             },
             connection_key,

@@ -44,6 +44,7 @@ export interface TaskWithProgress extends TaskRecord {
 export interface StatusSummary {
   drives: DriveConfig[];
   active_tasks: TaskWithProgress[];
+  active_count: number;
   finished_tasks: TaskRecord[];
 }
 

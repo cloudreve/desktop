@@ -46,7 +46,9 @@
     "syncingStatus": "{{count}} Datei(en) werden synchronisiert...",
     "upToDate": "Ihre Dateien sind aktuell.",
     "waiting": "Warten...",
-    "processing": "Verarbeitung..."
+    "processing": "Verarbeitung...",
+    "deleted": "Gelöscht",
+    "removedFromCloud": "Aus Cloudreve entfernt, auf diesem Gerät behalten"
   },
   "settings": {
     "title": "Einstellungen",
@@ -83,15 +85,30 @@
     "reauthorize": "Erneut autorisieren",
     "deleteDrive": "Löschen",
     "deleteDriveConfirm": "Sind Sie sicher, dass Sie \"{{name}}\" löschen möchten?",
+    "virtualFiles": "Virtuelle Dateien",
+    "virtualFilesDescription": "Dateien werden erst beim Öffnen heruntergeladen. Ausschalten, um alles auf diesem Gerät zu behalten.",
+    "maxDownloads": "Gleichzeitige Downloads",
+    "maxDownloadsDescription": "Wie viele Dateien gleichzeitig heruntergeladen werden. Mehr ist meist schneller, belastet aber Server und Verbindung stärker.",
+    "virtualFilesDisableConfirm": "Virtuelle Dateien für \"{{name}}\" ausschalten? Das gesamte Laufwerk wird auf dieses Gerät heruntergeladen, und Änderungen werden automatisch geladen. Stellen Sie sicher, dass genügend Speicherplatz vorhanden ist.",
+    "chooseFolders": "Ordner auswählen",
+    "chooseFoldersDescription": "Nicht ausgewählte Ordner bleiben in der Cloud und werden von diesem PC entfernt. Neue Ordner werden synchronisiert, solange Sie sie nicht abwählen.",
+    "syncAnotherFolder": "Weiteren Ordner synchronisieren",
+    "syncAnotherFolderDescription": "Wählen Sie einen Cloud-Ordner und seinen Speicherort auf diesem PC. Externe Laufwerke funktionieren auch, wenn sie mit NTFS formatiert sind.",
+    "cloudFolder": "Cloud-Ordner",
+    "allFiles": "Alle Dateien",
+    "noFolders": "Keine Ordner",
+    "startSync": "Synchronisierung starten",
+    "disconnectedDescription": "Der Ordner auf diesem PC wurde nicht gefunden. Liegt er auf einem externen Laufwerk, schließen Sie es an, dann geht die Synchronisierung automatisch weiter.",
     "ignorePatterns": "Ignoriermuster",
     "ignorePatternsTitle": "Ignoriermuster bearbeiten",
-    "ignorePatternsDescription": "Geben Sie gitignore-Muster ein, eines pro Zeile. Übereinstimmende Dateien werden nicht synchronisiert.",
+    "ignorePatternsDescription": "Geben Sie gitignore-Muster ein, eines pro Zeile. Übereinstimmende Dateien werden nicht synchronisiert. Sie können auch eine .ignore- oder .cloudreveignore-Datei in einem Ordner ablegen, um dort Regeln anzuwenden. Wenn Sie eine solche Datei hinzufügen, werden die passenden Dateien aus Cloudreve gelöscht und bleiben auf diesem Gerät. Eine leere Datei ignoriert den ganzen Ordner.",
     "ignorePatternsPlaceholder": "*.log\nnode_modules\n*.tmp",
     "ignorePatternsError": "Ungültige Muster: {{message}}",
     "save": "Speichern",
     "cancel": "Abbrechen",
     "driveStatus": {
       "active": "Aktiv",
+      "disconnected": "Ordner nicht gefunden",
       "eventPushLost": "Echtzeit-Event-Push unterbrochen",
       "credentialExpired": "Anmeldedaten abgelaufen"
     }

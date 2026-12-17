@@ -318,7 +318,7 @@ impl Client {
     }
 
     /// Get a valid access token, refreshing if necessary
-    pub(crate) async fn get_access_token(&self) -> ApiResult<String> {
+    pub async fn get_access_token(&self) -> ApiResult<String> {
         let store = self.tokens.read().await;
 
         // Check if we have tokens

@@ -46,7 +46,9 @@
     "syncingStatus": "{{count}}개 파일 동기화 중...",
     "upToDate": "파일이 최신 상태입니다.",
     "waiting": "대기 중...",
-    "processing": "처리 중..."
+    "processing": "처리 중...",
+    "deleted": "삭제됨",
+    "removedFromCloud": "Cloudreve에서 제거됨, 이 기기에는 유지됨"
   },
   "settings": {
     "title": "설정",
@@ -83,15 +85,30 @@
     "reauthorize": "재인증",
     "deleteDrive": "삭제",
     "deleteDriveConfirm": "\"{{name}}\"을(를) 삭제하시겠습니까?",
+    "virtualFiles": "가상 파일",
+    "virtualFilesDescription": "파일을 열 때 다운로드합니다. 끄면 모든 파일을 이 기기에 보관합니다.",
+    "maxDownloads": "동시 다운로드 수",
+    "maxDownloadsDescription": "동시에 다운로드하는 파일 수입니다. 많을수록 보통 빠르지만 서버와 네트워크에 더 큰 부담을 줍니다.",
+    "virtualFilesDisableConfirm": "\"{{name}}\"의 가상 파일을 끄시겠습니까? 드라이브 전체가 이 기기에 다운로드되며 변경 사항도 자동으로 다운로드됩니다. 디스크 공간이 충분한지 확인하세요.",
+    "chooseFolders": "폴더 선택",
+    "chooseFoldersDescription": "선택 해제한 폴더는 클라우드에 남고 이 PC에서는 제거됩니다. 새 폴더는 선택 해제하지 않는 한 동기화됩니다.",
+    "syncAnotherFolder": "다른 폴더 동기화",
+    "syncAnotherFolderDescription": "클라우드 폴더와 이 PC에서 보관할 위치를 선택하세요. NTFS로 포맷된 외장 드라이브도 사용할 수 있습니다.",
+    "cloudFolder": "클라우드 폴더",
+    "allFiles": "모든 파일",
+    "noFolders": "폴더 없음",
+    "startSync": "동기화 시작",
+    "disconnectedDescription": "이 PC에서 폴더를 찾을 수 없습니다. 외장 드라이브에 있다면 연결하면 동기화가 자동으로 계속됩니다.",
     "ignorePatterns": "제외 패턴",
     "ignorePatternsTitle": "제외 패턴 편집",
-    "ignorePatternsDescription": "gitignore 스타일의 패턴을 한 줄에 하나씩 입력하세요. 일치하는 파일은 동기화되지 않습니다.",
+    "ignorePatternsDescription": "gitignore 스타일의 패턴을 한 줄에 하나씩 입력하세요. 일치하는 파일은 동기화되지 않습니다. 폴더에 .ignore 또는 .cloudreveignore 파일을 넣어 해당 폴더에 규칙을 적용할 수도 있습니다. 추가하면 일치하는 파일이 Cloudreve에서 삭제되고 이 기기에는 유지됩니다. 빈 파일을 넣으면 폴더 전체가 무시됩니다.",
     "ignorePatternsPlaceholder": "*.log\nnode_modules\n*.tmp",
     "ignorePatternsError": "잘못된 패턴: {{message}}",
     "save": "저장",
     "cancel": "취소",
     "driveStatus": {
       "active": "활성",
+      "disconnected": "폴더를 찾을 수 없음",
       "eventPushLost": "실시간 이벤트 푸시 연결 끊김",
       "credentialExpired": "자격 증명 만료됨"
     }
